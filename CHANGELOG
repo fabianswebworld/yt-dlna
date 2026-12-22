@@ -2,7 +2,7 @@
 
 - New: Audio-only mode, enabling playback of just the audio track of e.g. a music video (saves bandwidth and allows for quicker startup and seeking)
 - New: Built-in TS muxer, enabling seeking and pausing, as well as a much faster start (used by default now instead of FFmpeg)
-- Changed: Default route for no-remux mode renamed from /play-no-remux/ to /no-remux/ to match documentation
+- Changed: Default route for no-remux mode renamed from /play-no-remux to /no-remux to match documentation
 - Changed: The DIAL server uses its own UDN UUID now, instead of reusing the DLNA server's one
 - Improved: The DLNA server is using a threaded HTTP server now, improving performance with many parallel clients
 - Improved: CDN URL cache is now kept in RAM (but regularly persisted), reducing SD-card/disk reads
