@@ -154,8 +154,9 @@ function selectNode(node) {
     document.getElementById('mode-inherit-opt').disabled = false;
     document.getElementById('node-mode').value = node.mode || '';
     
+    const isItem = (node.type !== 'folder' && !node.children);
     const itemFields = document.getElementById('item-only-fields');
-    if (node.type === 'item') {
+    if (isItem) {
         itemFields.classList.remove('hidden');
         document.getElementById('node-url').value = node.url || '';
     } else {
@@ -163,7 +164,7 @@ function selectNode(node) {
     }
 
     const mimeSelect = document.getElementById('node-mime');
-    if (node.type === 'item') {
+    if (isItem) {
         document.getElementById('item-mime-group').classList.remove('hidden');
         mimeSelect.value = node.mime_type || ''; 
     } else {
@@ -177,7 +178,7 @@ function updateActiveNode() {
     if (!activeNode) return;
     activeNode.name = document.getElementById('node-name').value;
     activeNode.mode = document.getElementById('node-mode').value;
-    if (activeNode.type === 'item') {
+    if (activeNode !== treeData && activeNode.type !== 'folder' && !activeNode.children) {
         activeNode.url = document.getElementById('node-url').value;
         activeNode.mime_type = document.getElementById('node-mime').value;
     }

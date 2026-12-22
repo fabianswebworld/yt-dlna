@@ -1,7 +1,34 @@
+1.4.0 (not yet released)
+
+- New: Audio-only mode, enabling playback of just the audio track of e.g. a music video (saves bandwidth and allows for quicker startup and seeking)
+- New: Built-in TS muxer, enabling seeking and pausing, as well as a much faster start (used by default now instead of FFmpeg)
+- Changed: Default route for no-remux mode renamed from /play-no-remux/ to /no-remux/ to match documentation
+- Changed: The DIAL server uses its own UDN UUID now, instead of reusing the DLNA server's one
+- Improved: The DLNA server is using a threaded HTTP server now, improving performance with many parallel clients
+- Improved: CDN URL cache is now kept in RAM (but regularly persisted), reducing SD-card/disk reads
+- Improved: Reduced startup and seeking latency, and improved overall performance, in 'proxy' mode
+- Improved: Added upstream timeouts, better socket cleanup, and MIME type refresh on retries of expired URLs in 'proxy' mode
+- Improved: DLNA time-seeking (TimeSeekRange.dlna.org / OP=11) is now supported, improving MPEG-TS compatibility/seeking on many TVs
+- Improved: Custom playlists now fully support no-remux modes (including in the Custom Playlist Editor and pre-caching)
+- Improved: Better error handling in DIAL/Cast pairing registration, accounting for changes in YouTube's Lounge API
+- Improved: Version number in Dashboard header now links to yt-dlna's GitHub repository page
+- Fixed: DIAL/Cast pairing works again, adapting to breaking changes in YouTube's Lounge API
+- Fixed: Refreshing of Custom Playlists in "Watch Later" (resolving) mode via the DLNA "Refresh" item didn't work
+- Fixed: Proxy returned HTTP 200 instead of 500 if ffmpeg couldn't be executed in remux mode
+- Fixed: Batch CDN URL resolution kept using startup remux settings after a configuration reload
+- Fixed: Saving via the raw config API (/api/config/raw) did not trigger a config reload
+- Fixed: Cache refresh in proxy mode broke for full video URLs containing colons
+- Fixed: Race condition if a playlist was renamed during a sync
+- Fixed: Picking a specific renderer on "Play-to" page didn't work and silently fell back to default/last used
+- Fixed: Caption for format-specific remuxing proxy modes was wrong in some dropdowns (TS instead of MP4)
+- Fixed: Duplicate keys or sections in yt-dlna.conf no longer crash on startup
+- Fixed: URLs of items added to a Custom Playlist via the "Quick Add" page could not be edited in the Custom Playlist Editor
+- Fixed: Drag-and-drop reorder was impossible when 'Watch Later' badge was present for a playlist
+
 1.3.2 (2026-11-02)
 
-- Fixed: In some cases, ffmpeg processes could not have been properly cleaned up on disconnect
 - Improved: Requesting URLs in 'hit' mode is now debounced (won't hit same URL twice in 2 seconds)
+- Fixed: In some cases, ffmpeg processes could not have been properly cleaned up on disconnect
 
 1.3.1 (2026-09-23)
 

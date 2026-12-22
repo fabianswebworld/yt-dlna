@@ -85,18 +85,23 @@
                             <label for="mode-select">Proxy Mode</label>
                             <select id="mode-select" class="input">
                                 <option value="" selected>Inherit from playlist root</option>
-                                <optgroup label="resolving modes (CDN target URL)">
-                                    <option value="default">default (configured default proxy mode)</option>
+                                <optgroup label="basic">
+                                    <option value="default">default (configured proxy mode, audio &amp; video)</option>
+                                    <option value="audio">audio (audio only, e.g. for music)</option>
+                                </optgroup>
+                                <optgroup label="advanced - resolving modes (CDN target URL)">
                                     <option value="redirect">redirect (HTTP 302 to CDN URL)</option>
                                     <option value="proxy">proxy (tunnel from CDN URL)</option>
                                     <option value="remux">remux (force remux, configured format)</option>
                                     <option value="remux_ts">remux_ts (force remux to MPEG-TS)</option>
-                                    <option value="remux_mp4">remux_mp4 (force remux to MPEG-TS)</option>
+                                    <option value="remux_mp4">remux_mp4 (force remux to MP4)</option>
                                     <option value="no-remux">no-remux (default proxy mode, never remux)</option>
                                     <option value="redirect-no-remux">redirect-no-remux ('redirect' mode, never remux)</option>
                                     <option value="proxy-no-remux">proxy-no-remux ('proxy' mode, never remux)</option>
+                                    <option value="redirect-audio">redirect-audio ('redirect' mode, audio only)</option>
+                                    <option value="proxy-audio">proxy-audio ('proxy' mode, audio only)</option>
                                 </optgroup>
-                                <optgroup label="non-resolving modes (static target URL)">
+                                <optgroup label="advanced - non-resolving modes (static target URL)">
                                     <option value="direct">direct (source URL)</option>
                                     <option value="bounce">bounce (HTTP 302 to source URL)</option>
                                     <option value="reflect">reflect (tunnel from source URL)</option>

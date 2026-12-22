@@ -423,7 +423,8 @@ function toggleOverride(checkbox) {
         const keyMap = { 
             'limit': 'limit_items', 'sort': 'sort_by', 'srv': 'service', 'ttl': 'cache_ttl',
             'cookiespl': 'use_cookies_for_playlists', 'cookiespb': 'use_cookies_for_playback',
-            'cookiepath': 'cookie_path', 'fmt': 'format', 'fmtdash': 'format_dash', 'titlefmt': 'title_format'
+            'cookiepath': 'cookie_path', 'fmt': 'format', 'fmtdash': 'format_dash', 'fmtaudio': 'format_audio',
+            'titlefmt': 'title_format'
         };
         const globalVal = getGlobalValue(sectionType, keyMap[fieldName] || fieldName);
         if (input.type === 'checkbox') input.checked = (globalVal === 'yes');
@@ -611,6 +612,20 @@ function renderPlaylistsTab(configData) {
     });
     const uniqueServices = [...new Set(serviceOptions)];
 
+    const modeOptions = [
+        ['default', 'default (configured proxy mode, audio & video)'],
+        ['audio', 'audio (audio only, e.g. for music)']
+    ];
+
+    const renderModeOptions = (selectedVal) => {
+        const valNorm = selectedVal || 'default';
+        let optsHtml = modeOptions.map(([val, label]) => `<option value="${val}" ${val === valNorm ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('');
+        if (!modeOptions.some(([val]) => val === valNorm)) {
+            optsHtml += `<option value="${escapeHtml(valNorm)}" selected>${escapeHtml(valNorm)} (custom, from config)</option>`;
+        }
+        return optsHtml;
+    };
+
     let html = `
         <div class="playlist-card collapsed" id="playlists-defaults-card">
             <div class="playlist-card-header">
@@ -668,9 +683,11 @@ function renderPlaylistsTab(configData) {
         const isPlaylistSyncEnabled = (opts.enable_sync !== 'no' && opts.enable_sync !== 'off');
 
         const hasSrvOverride = isOverridden(sec, 'service');
+        const hasModeOverride = isOverridden(sec, 'mode');
         const hasLimitOverride = isOverridden(sec, 'limit_items');
         const hasSortOverride = isOverridden(sec, 'sort_by');
         const hasSyncIntOverride = isOverridden(sec, 'sync_interval');
+        const effectiveMode = hasModeOverride ? opts.mode : 'default';
 
         const effectiveInterval = hasSyncIntOverride ? opts.sync_interval : (globalSync.sync_interval || 3600);
 
@@ -683,6 +700,7 @@ function renderPlaylistsTab(configData) {
                             <span class="playlist-title">${escapeHtml(title)}</span>
                             <div class="playlist-meta-line">
                                 <span class="meta-item">Service: <strong data-pl-srv-label="${escapeHtml(title)}">${service}</strong></span>
+                                <span class="meta-item">Mode: <strong>${escapeHtml(effectiveMode)}</strong></span>
                                 <span class="meta-item">Items: <strong data-pl-title="${escapeHtml(title)}">${count}</strong></span>
                                 <span class="meta-item">Last sync: <strong data-pl-sync="${escapeHtml(title)}">${lastSyncStr}</strong></span>
                             </div>
@@ -709,13 +727,24 @@ function renderPlaylistsTab(configData) {
                                 <input type="text" id="pl-rename-${escapeJs(title)}" value="${escapeHtml(title)}" oninput="markCardDirty(this.closest('.playlist-card'))">
                             </div>
 
-                            <div class="field-row ${hasSrvOverride ? '' : 'disabled'}">
-                                <input type="checkbox" class="override-checkbox" onchange="toggleOverride(this)" ${hasSrvOverride ? 'checked' : ''}>
-                                <div class="field-content form-group">
-                                    <label>Service profile</label>
-                                    <select id="pl-srv-${escapeJs(title)}" oninput="markCardDirty(this.closest('.playlist-card'))" ${hasSrvOverride ? '' : 'disabled'}>
-                                        ${uniqueServices.map(s => `<option value="${s}" ${s === (hasSrvOverride ? opts.service : globalOpts.default_service) ? 'selected' : ''}>${s}</option>`).join('')}
-                                    </select>
+                            <div class="form-row">
+                                <div class="field-row ${hasSrvOverride ? '' : 'disabled'}">
+                                    <input type="checkbox" class="override-checkbox" onchange="toggleOverride(this)" ${hasSrvOverride ? 'checked' : ''}>
+                                    <div class="field-content form-group">
+                                        <label>Service profile</label>
+                                        <select id="pl-srv-${escapeJs(title)}" oninput="markCardDirty(this.closest('.playlist-card'))" ${hasSrvOverride ? '' : 'disabled'}>
+                                            ${uniqueServices.map(s => `<option value="${s}" ${s === (hasSrvOverride ? opts.service : globalOpts.default_service) ? 'selected' : ''}>${s}</option>`).join('')}
+                                        </select>
+                                    </div>
+                                </div>
+                                <div class="field-row ${hasModeOverride ? '' : 'disabled'}">
+                                    <input type="checkbox" class="override-checkbox" onchange="toggleOverride(this)" ${hasModeOverride ? 'checked' : ''}>
+                                    <div class="field-content form-group">
+                                        <label>Individual proxy mode</label>
+                                        <select id="pl-mode-${escapeJs(title)}" oninput="markCardDirty(this.closest('.playlist-card'))" ${hasModeOverride ? '' : 'disabled'}>
+                                            ${renderModeOptions(effectiveMode)}
+                                        </select>
+                                    </div>
                                 </div>
                             </div>
 
@@ -811,7 +840,7 @@ function renderCustomPlaylistsTab(registry) {
                 <div class="playlist-card-header">
                     <div class="playlist-title-group" onclick="togglePlaylistCard(this)">
                         <span class="chevron">▲</span>
-                        <span class="playlist-title">
+                        <span class="playlist-title" data-name="${escapeHtml(reg.name)}">
                             ${escapeHtml(reg.name)}
                             ${isPrecache ? '<span class="badge badge-blue" title="CDN pre-resolving (Watch-Later mode) enabled">Watch Later</span>' : ''}
                         </span>
@@ -915,7 +944,7 @@ async function handleDragEnd(e) {
         
         const container = draggedElement.parentNode;
         const titles = Array.from(container.querySelectorAll('.playlist-title'))
-                            .map(el => el.textContent.trim());
+                            .map(el => el.getAttribute('data-name') || el.textContent.trim());
 
         const isCustom = container.id === 'custom-playlists-list';
         const endpoint = isCustom ? '/api/playlists/custom/reorder' : '/api/playlists/online/reorder';
@@ -983,7 +1012,13 @@ function getGlobalValue(sectionType, key) {
     if (sectionType === 'playlists' && key === 'sync_interval') {
         return (parsedConfigData['sync'] && parsedConfigData['sync']['sync_interval']) || "3600";
     }
-    return (parsedConfigData[sectionType] && parsedConfigData[sectionType][key]) || "";
+    if (sectionType === 'playlists' && key === 'mode') {
+        return "default";
+    }
+    if (sectionType === 'playlists' && key === 'service') {
+        return (parsedConfigData['playlists'] && parsedConfigData['playlists']['default_service']) || "auto";
+    }
+    return (parsedConfigData[sectionType] && parsedConfigData[sectionType][key]) || (sectionType === 'services' && parsedConfigData.resolved_services && parsedConfigData.resolved_services.global && parsedConfigData.resolved_services.global[key]) || "";
 }
 
 async function savePlaylistDefaults() {
@@ -1007,6 +1042,7 @@ async function savePlaylistCard(oldTitle) {
     updateData['url'] = document.getElementById(`pl-url-${oldTitle}`).value.trim();
     
     collectField(updateData, `pl-srv-${oldTitle}`, 'service', false);
+    collectField(updateData, `pl-mode-${oldTitle}`, 'mode', false);
     collectField(updateData, `pl-limit-${oldTitle}`, 'limit_items', false);
     collectField(updateData, `pl-sort-${oldTitle}`, 'sort_by', false);
     collectField(updateData, `pl-sync-int-${oldTitle}`, 'sync_interval', false);
@@ -1047,6 +1083,7 @@ async function saveServiceCard(sec, oldSName) {
     collectField(updateData, `srv-cookiepath-${oldSName}`, 'cookie_path', isGlobal);
     collectField(updateData, `srv-fmt-${oldSName}`, 'format', isGlobal);
     collectField(updateData, `srv-fmtdash-${oldSName}`, 'format_dash', isGlobal);
+    collectField(updateData, `srv-fmtaudio-${oldSName}`, 'format_audio', isGlobal);
     collectField(updateData, `srv-ttl-${oldSName}`, 'cache_ttl', isGlobal);
     if (isGlobal && updateData.hasOwnProperty('cache_ttl')) {
         if (!parsedConfigData['proxy']) parsedConfigData['proxy'] = {};
@@ -1157,6 +1194,13 @@ function renderServicesTab(configData) {
                                 <div class="field-content form-group">
                                     <label>Format selector for DASH streams (if remuxing is needed)</label>
                                     <input type="text" id="srv-fmtdash-${escapeJs(keyName)}" value="${escapeHtml(getVal('format_dash') || '')}" oninput="markCardDirty(this.closest('.service-card'))" ${checkOverride('format_dash') ? '' : 'disabled'}>
+                                </div>
+                            </div>
+                            <div class="field-row ${checkOverride('format_audio') ? '' : 'disabled'}">
+                                ${!isGlobal ? `<input type="checkbox" class="override-checkbox" onchange="toggleOverride(this)" ${isOverridden(sec, 'format_audio') ? 'checked' : ''} title="Override global setting">` : ''}
+                                <div class="field-content form-group">
+                                    <label>Format selector for audio-only streams</label>
+                                    <input type="text" id="srv-fmtaudio-${escapeJs(keyName)}" value="${escapeHtml(getVal('format_audio') || '')}" oninput="markCardDirty(this.closest('.service-card'))" ${checkOverride('format_audio') ? '' : 'disabled'}>
                                 </div>
                             </div>
                             <div class="field-row ${checkOverride('cache_ttl') ? '' : 'disabled'}">
@@ -1275,7 +1319,7 @@ function renderSettingsForm(configData) {
                     </select>
                 </div>
                 <div class="switch-container margin-top">
-                    <span class="switch-label">Enable on-the-fly remuxing with FFmpeg</span>
+                    <span class="switch-label">Enable on-the-fly remuxing (using FFmpeg or internal TS muxer)</span>
                     <label class="switch">
                         <input type="checkbox" name="proxy.enable_remux" ${proxy.enable_remux !== 'no' ? 'checked' : ''}>
                         <span class="slider"></span>
@@ -1291,6 +1335,13 @@ function renderSettingsForm(configData) {
                         <option value="ts" ${proxy.remux_target_format === 'ts' ? 'selected' : ''}>ts (MPEG-TS)</option>
                         <option value="mp4" ${proxy.remux_target_format === 'mp4' ? 'selected' : ''}>mp4 (MP4)</option>
                     </select>
+                </div>
+                <div class="switch-container margin-top">
+                    <span class="switch-label">Use built-in seekable MPEG-TS muxer (only for 'ts', no FFmpeg needed)</span>
+                    <label class="switch">
+                        <input type="checkbox" name="proxy.remux_use_internal_ts_muxer" ${proxy.remux_use_internal_ts_muxer !== 'no' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
                 </div>
                 <div class="switch-container margin-top">
                     <span class="switch-label">Enable CDN URL caching</span>
@@ -1353,12 +1404,29 @@ function renderSettingsForm(configData) {
                 </div>
                 <div class="form-group">
                     <label>DIAL server display name</label>
-                    <input type="text" name="dlna.dial_friendly_name" value="${escapeHtml(dlna.dial_friendly_name || 'yt-dlna Media Renderer')}">
+                    <input type="text" name="dlna.dial_friendly_name" value="${escapeHtml(dlna.dial_friendly_name || 'yt-dlna Cast/UPnP Bridge')}">
+                </div>
+                <div class="form-group">
+                    <label>DIAL server mode</label>
+                    <select name="dlna.dial_mode">
+                        <option value="" ${!dlna.dial_mode || dlna.dial_mode === 'default' ? 'selected' : ''}>default (configured proxy mode, audio &amp; video)</option>
+                        <option value="audio" ${dlna.dial_mode === 'audio' ? 'selected' : ''}>audio (audio only, e.g. for music)</option>
+                        ${dlna.dial_mode && dlna.dial_mode !== 'default' && dlna.dial_mode !== 'audio' ? `<option value="${escapeHtml(dlna.dial_mode)}" selected>${escapeHtml(dlna.dial_mode)} (custom, from config)</option>` : ''}
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>DIAL Server UDN (Unique Device Name)</label>
+                    <input type="text" name="dlna.dial_uuid" value="${escapeHtml(dlna.dial_uuid || '')}">
+                    <p class="card-desc margin-top">To auto-generate a new unique ID, clear the above field and restart the daemon.</p>
                 </div>
                 <div class="form-group">
                     <label>DIAL Screen ID</label>
                     <input type="text" name="dlna.dial_screen_id" value="${escapeHtml(dlna.dial_screen_id || '')}">
-                    <p class="card-desc margin-top">To auto-generate a new unique ID, clear the above field and restart the daemon.</p>
+                </div>
+                <div class="form-group">
+                    <label>DIAL Screen ID Secret</label>
+                    <input type="text" name="dlna.dial_screen_id_secret" value="${escapeHtml(dlna.dial_screen_id_secret || '')}">
+                    <p class="card-desc margin-top">To auto-generate a new valid ID/secret pair via YouTube, clear either field above and restart the daemon.</p>
                 </div>
             </div>
         </div>
@@ -1424,7 +1492,7 @@ function renderSettingsForm(configData) {
                     <input type="text" name="yt-dlp.executable_path" value="${escapeHtml(ytdlp.executable_path || '/usr/local/bin/yt-dlp')}">
                 </div>
                 <div class="form-group">
-                    <label>FFmpeg executable path (only needed for remultiplexing)</label>
+                    <label>FFmpeg executable path (only needed for remultiplexing to MP4)</label>
                     <input type="text" name="ffmpeg.executable_path" value="${escapeHtml(ffmpeg.executable_path || '/usr/bin/ffmpeg')}">
                 </div>
                 <div class="form-group">

@@ -79,18 +79,23 @@
                         <div class="form-group" style="flex: 1;">
                             <label for="mode-select">Proxy Mode</label>
                             <select id="mode-select" class="input">
-                                <optgroup label="resolving modes (CDN target URL)">
-                                    <option value="default" selected>default (configured default proxy mode)</option>
+                                <optgroup label="basic">
+                                    <option value="default" selected>default (configured proxy mode, audio &amp; video)</option>
+                                    <option value="audio">audio (audio only, e.g. for music)</option>
+                                </optgroup>
+                                <optgroup label="advanced - resolving modes (CDN target URL)">
                                     <option value="redirect">redirect (HTTP 302 to CDN URL)</option>
                                     <option value="proxy">proxy (tunnel from CDN URL)</option>
                                     <option value="remux">remux (force remux, configured format)</option>
                                     <option value="remux_ts">remux_ts (force remux to MPEG-TS)</option>
-                                    <option value="remux_mp4">remux_mp4 (force remux to MPEG-TS)</option>
+                                    <option value="remux_mp4">remux_mp4 (force remux to MP4)</option>
                                     <option value="no-remux">no-remux (default proxy mode, never remux)</option>
                                     <option value="redirect-no-remux">redirect-no-remux ('redirect' mode, never remux)</option>
                                     <option value="proxy-no-remux">proxy-no-remux ('proxy' mode, never remux)</option>
+                                    <option value="redirect-audio">redirect-audio ('redirect' mode, audio only)</option>
+                                    <option value="proxy-audio">proxy-audio ('proxy' mode, audio only)</option>
                                 </optgroup>
-                                <optgroup label="non-resolving modes (static target URL)">
+                                <optgroup label="advanced - non-resolving modes (static target URL)">
                                     <option value="direct">direct (source URL)</option>
                                     <option value="bounce">bounce (HTTP 302 to source URL)</option>
                                     <option value="reflect">reflect (tunnel from source URL)</option>
@@ -185,7 +190,7 @@
                 if (discoveredRenderers.length > 0) {
                     discoveredRenderers.forEach(r => {
                         const opt = document.createElement('option');
-                        opt.value = r.control_url || r.name;
+                        opt.value = r.udn || r.name;
                         opt.textContent = `${r.name} (${r.ip || 'LAN'})`;
                         group.appendChild(opt);
                     });
@@ -237,6 +242,7 @@
             const knownModes = [
                 'remux_ts', 'remux_mp4', 'remux', 'redirect', 'proxy', 'play',
                 'no-remux', 'play-no-remux', 'redirect-no-remux', 'proxy-no-remux',
+                'audio', 'play-audio', 'redirect-audio', 'proxy-audio',
                 'direct', 'bounce', 'reflect'
             ];
 
@@ -265,7 +271,8 @@
                 const oneToken = decodeURIComponent(tokens[idx]).toLowerCase();
                 if (knownModes.includes(oneToken)) {
                     if (oneToken !== 'play') {
-                        document.getElementById('mode-select').value = oneToken;
+                        const mappedMode = (oneToken === 'play-no-remux' ? 'no-remux' : (oneToken === 'play-audio' ? 'audio' : oneToken));
+                        document.getElementById('mode-select').value = mappedMode;
                         expertPanel.classList.add('open');
                         expertToggle.textContent = '▲ Hide advanced options';
                     }

@@ -12,6 +12,7 @@ import sys
 import time
 import socket
 import json
+import urllib.parse
 import subprocess
 import configparser
 import threading
@@ -19,7 +20,7 @@ import yt_dlp
 import queue
 from collections import deque
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 
 # step up one level to application root where config and data folders reside
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +33,8 @@ CACHE_PATH = os.path.join(DATA_DIR, 'urlcache.json')
 
 _LIBRARY_CACHE = None
 _LIBRARY_MTIME = 0
+_CACHE_DATA = None
+_CACHE_MTIME = 0
 _CONFIG_CACHE = None
 
 _LOG_SRC = __name__
@@ -87,7 +90,13 @@ def load_config(force_reload=False):
             config.optionxform = str
             if os.path.exists(CONFIG_FILE):
                 log(_LOG_SRC, f"Loading configuration from {CONFIG_FILE}", "load_config", level=5, type='D')
-                config.read(CONFIG_FILE, encoding='utf-8')
+                try:
+                    config.read(CONFIG_FILE, encoding='utf-8')
+                except (configparser.DuplicateOptionError, configparser.DuplicateSectionError) as e:
+                    log(_LOG_SRC, f"Duplicate entry in yt-dlna.conf (line {e}). Using last occurrence; please clean up file.", "load_config", level=2, type='W')
+                    config = configparser.ConfigParser(strict=False)
+                    config.optionxform = str
+                    config.read(CONFIG_FILE, encoding='utf-8')
             else:
                 log("utils", "Configuration file not found, using defaults.", level=2, type='W')
             _CONFIG_CACHE = config
@@ -222,13 +231,28 @@ def get_library(force_reload=False):
                 
     return _LIBRARY_CACHE
 
+def _load_cache_locked():
+    """Loads urlcache.json into RAM (caller must hold _cache_file_lock)."""
+    global _CACHE_DATA, _CACHE_MTIME
+    current_mtime = os.path.getmtime(CACHE_PATH) if os.path.exists(CACHE_PATH) else 0
+    if _CACHE_DATA is None or current_mtime != _CACHE_MTIME:
+        if os.path.exists(CACHE_PATH):
+            try:
+                with open(CACHE_PATH, 'r', encoding='utf-8') as f:
+                    _CACHE_DATA = json.load(f)
+                _CACHE_MTIME = current_mtime
+            except Exception as e:
+                log("utils", f"Error reading URL cache: {e}", context="cache", level=1, type='E')
+                _CACHE_DATA = {}
+                _CACHE_MTIME = current_mtime
+        else:
+            _CACHE_DATA = {}
+            _CACHE_MTIME = 0
+    return _CACHE_DATA
+
 def get_cache_count():
-    if os.path.exists(CACHE_PATH):
-        try:
-            with open(CACHE_PATH, 'r', encoding='utf-8') as f:
-                return len(json.load(f))
-        except: pass
-    return 0
+    with _cache_file_lock:
+        return len(_load_cache_locked())
 
 def _update_config_file(updates_dict, add_to_top_keys=None):
     """
@@ -508,6 +532,75 @@ def get_stream_pattern():
         pattern = config.get('proxy', 'proxy_url_pattern', fallback='/play/{service}/{video_id}')
     return pattern
 
+def get_mode_url_pattern(mode='default'):
+    config = load_config()
+    mode = (mode or 'default').strip().lower()
+    default_pattern = get_stream_pattern()
+    mode_pattern_map = {
+        'default': default_pattern,
+        'redirect': config.get('proxy', 'proxy_url_pattern_redirect', fallback='/redirect/{service}/{video_id}'),
+        'proxy': config.get('proxy', 'proxy_url_pattern_proxy', fallback='/proxy/{service}/{video_id}'),
+        'remux': config.get('proxy', 'proxy_url_pattern_remux', fallback='/remux/{service}/{video_id}'),
+        'remux_mp4': config.get('proxy', 'proxy_url_pattern_remux_mp4', fallback='/remux/mp4/{service}/{video_id}'),
+        'remux_ts': config.get('proxy', 'proxy_url_pattern_remux_ts', fallback='/remux/ts/{service}/{video_id}'),
+        'no-remux': config.get('proxy', 'proxy_url_pattern_no_remux', fallback='/no-remux/{service}/{video_id}'),
+        'redirect-no-remux': config.get('proxy', 'proxy_url_pattern_redirect_no_remux', fallback='/redirect-no-remux/{service}/{video_id}'),
+        'proxy-no-remux': config.get('proxy', 'proxy_url_pattern_proxy_no_remux', fallback='/proxy-no-remux/{service}/{video_id}'),
+        'audio': config.get('proxy', 'proxy_url_pattern_audio', fallback='/audio/{service}/{video_id}'),
+        'redirect-audio': config.get('proxy', 'proxy_url_pattern_redirect_audio', fallback='/redirect-audio/{service}/{video_id}'),
+        'proxy-audio': config.get('proxy', 'proxy_url_pattern_proxy_audio', fallback='/proxy-audio/{service}/{video_id}'),
+    }
+    return mode_pattern_map.get(mode, default_pattern)
+
+def build_proxy_url(video_id, service_name='auto', mode='default', base_url=None):
+    if base_url is None:
+        base_url = get_stream_base_url()
+    pattern = get_mode_url_pattern(mode)
+    encoded_v_id = urllib.parse.quote(str(video_id), safe='')
+    route = (pattern
+             .replace('{service}', str(service_name or 'auto'))
+             .replace('{video_id}', encoded_v_id))
+    if not route.startswith('/'):
+        route = '/' + route
+    return f"{base_url}{route}"
+
+def refresh_library_proxy_urls():
+    """Rewrites proxy_url and mode in playlists.json to match current yt-dlna.conf settings."""
+    if not os.path.exists(JSON_PATH):
+        return
+    playlists_cfg = {pl['title']: pl for pl in get_playlists_config()}
+    base_url = get_stream_base_url()
+    changed = False
+
+    with _file_lock:
+        library = get_library(force_reload=True)
+        for title, pl_data in library.items():
+            if not isinstance(pl_data, dict):
+                continue
+            cfg = playlists_cfg.get(title)
+            if not cfg:
+                continue
+            pl_service = cfg['service']
+            pl_mode = cfg.get('mode', 'default')
+            if pl_data.get('service') != pl_service:
+                pl_data['service'] = pl_service
+                changed = True
+            for item in pl_data.get('items', []):
+                if not isinstance(item, dict) or item.get('is_error'):
+                    continue
+                v_id = item.get('id')
+                if not v_id:
+                    continue
+                new_url = build_proxy_url(v_id, service_name=pl_service, mode=pl_mode, base_url=base_url)
+                if item.get('proxy_url') != new_url:
+                    item['proxy_url'] = new_url
+                    changed = True
+
+        if changed:
+            replace_save_json(JSON_PATH, library, indent=4)
+            get_library(force_reload=True)
+            log(_LOG_SRC, "Updated proxy URLs in playlists.json to match configuration.", "library", level=4)
+
 def format_duration_display(seconds):
     if not seconds or seconds == 'unknown':
         return ""
@@ -569,6 +662,7 @@ def get_service_config(service_name='auto'):
     global_cookie_path = config.get('services', 'cookie_path', fallback='data/cookies.txt').strip()
     global_fmt = config.get('services', 'format', fallback='b[ext=mp4][protocol^=http]/18/b/best').strip()
     global_fmt_dash = config.get('services', 'format_dash', fallback='').strip()
+    global_fmt_audio = config.get('services', 'format_audio', fallback='').strip() or 'ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba'
     global_title_fmt = config.get('services', 'title_format', fallback='{index}. {channel}: {title} ({duration})').strip()
     
     global_enable_cache = config.getboolean('proxy', 'enable_cache', fallback=True)
@@ -585,6 +679,7 @@ def get_service_config(service_name='auto'):
         extractor = extractor_raw if extractor_raw else (None if service_name == 'auto' else service_name)
         fmt = sec.get('format', fallback=global_fmt).strip()
         fmt_dash = sec.get('format_dash', fallback=global_fmt_dash).strip()
+        fmt_audio = sec.get('format_audio', fallback=global_fmt_audio).strip() or global_fmt_audio
         title_fmt = sec.get('title_format', fallback=global_title_fmt).strip()
     else:
         use_pl_cookies = global_use_pl_cookies
@@ -596,6 +691,7 @@ def get_service_config(service_name='auto'):
         extractor = None if service_name == 'auto' else ('youtube' if service_name == 'youtube' else service_name)
         fmt = global_fmt
         fmt_dash = global_fmt_dash
+        fmt_audio = global_fmt_audio
         title_fmt = global_title_fmt
         
     return {
@@ -603,6 +699,7 @@ def get_service_config(service_name='auto'):
         'extractor': extractor,
         'format': fmt,
         'format_dash': fmt_dash,
+        'format_audio': fmt_audio,
         'use_cookies_for_playlists': use_pl_cookies,
         'use_cookies_for_playback': use_pb_cookies,
         'cookie_path': cookie_path,
@@ -625,6 +722,7 @@ def get_playlists_config():
             title = section.split('playlists:', 1)[1].strip()
             sec = config[section]
             service = sec.get('service', fallback=default_service).strip().lower()
+            mode = sec.get('mode', fallback='default').strip().lower() or 'default'
             url = sec.get('url', fallback='').strip()
             limit_items = sec.getint('limit_items', fallback=global_limit)
             sort_by = sec.get('sort_by', fallback=global_sort).strip().lower()
@@ -633,6 +731,7 @@ def get_playlists_config():
                 playlists.append({
                     'title': title,
                     'service': service,
+                    'mode': mode,
                     'url': url,
                     'limit_items': limit_items,
                     'sort_by': sort_by,
@@ -692,7 +791,41 @@ def format_item_title(entry, enum_idx=1):
 
 # --- CDN URL cache helpers ---
 
+# --- CDN URL cache helpers ---
+
+def normalize_cache_key(video_id):
+    """Normalizes standard YouTube video URLs to their 11-char ID for consistent urlcache keys."""
+    if not video_id:
+        return video_id
+    key = urllib.parse.unquote(str(video_id)).strip()
+    if not (key.startswith('http://') or key.startswith('https://')):
+        return key
+    try:
+        parsed = urllib.parse.urlparse(key)
+        host = (parsed.hostname or '').lower()
+        if host.startswith('www.'):
+            host = host[4:]
+        if host == 'youtu.be':
+            cand = parsed.path.lstrip('/').split('/', 1)[0]
+            if len(cand) == 11 and all(c.isalnum() or c in '_-' for c in cand):
+                return cand
+        elif host in ('youtube.com', 'm.youtube.com', 'music.youtube.com'):
+            if parsed.path == '/watch':
+                v = urllib.parse.parse_qs(parsed.query).get('v', [None])[0]
+                if v and len(v) == 11 and all(c.isalnum() or c in '_-' for c in v):
+                    return v
+            else:
+                parts = [p for p in parsed.path.split('/') if p]
+                if len(parts) >= 2 and parts[0] in ('shorts', 'embed', 'live'):
+                    cand = parts[1]
+                    if len(cand) == 11 and all(c.isalnum() or c in '_-' for c in cand):
+                        return cand
+    except Exception:
+        pass
+    return key
+
 def get_cached_url(video_id, service_name='auto', min_remaining_ttl=0):
+    video_id = normalize_cache_key(video_id)
     srv_cfg = get_service_config(service_name)
     if not srv_cfg['enable_cache']:
         return None
@@ -704,71 +837,115 @@ def get_cached_url(video_id, service_name='auto', min_remaining_ttl=0):
         
     with _cache_file_lock:
         try:
-            with open(CACHE_PATH, 'r', encoding='utf-8') as f:
-                cache = json.load(f)
-            
+            cache = _load_cache_locked()
             entry = cache.get(video_id)
             if entry:
                 cached_time = entry.get('timestamp', 0)
                 # ttl == 0 indicates infinite cache
                 if ttl == 0:
-                    return entry
-                    
-                remaining_ttl = ttl - (time.time() - cached_time)
+                    return dict(entry)
+
+                now = time.time()
+                field_ts = entry.get('timestamps')
+                if isinstance(field_ts, dict):
+                    filtered = dict(entry)
+                    has_media = False
+                    for field in ('url', 'audio_url', 'video_url'):
+                        if filtered.get(field):
+                            ts = field_ts.get(field, cached_time)
+                            if (ttl - (now - ts)) > min_remaining_ttl:
+                                has_media = True
+                            else:
+                                filtered.pop(field, None)
+                                if field == 'video_url':
+                                    filtered['is_dash'] = False
+                    if has_media:
+                        return filtered
+                    return None
+
+                remaining_ttl = ttl - (now - cached_time)
                 if remaining_ttl > min_remaining_ttl:
-                    return entry
+                    return dict(entry)
         except Exception:
             pass
     return None
 
 def set_cached_url(video_id, entry_data, service_name='auto'):
+    global _CACHE_DATA, _CACHE_MTIME
+    video_id = normalize_cache_key(video_id)
     srv_cfg = get_service_config(service_name)
     if not srv_cfg['enable_cache']:
         return
 
     with _cache_file_lock:
-        cache = {}
-        if os.path.exists(CACHE_PATH):
-            try:
-                with open(CACHE_PATH, 'r', encoding='utf-8') as f:
-                    cache = json.load(f)
-            except Exception:
-                cache = {}
+        cache = dict(_load_cache_locked())
 
+        now = time.time()
         if isinstance(entry_data, dict):
             cache_entry = dict(entry_data)
-            cache_entry['timestamp'] = time.time()
+            cache_entry['timestamp'] = now
             cache_entry['service'] = service_name
         else:
             cache_entry = {
                 'url': entry_data,
-                'timestamp': time.time(),
+                'timestamp': now,
                 'service': service_name
             }
 
+        # track per-field timestamps so carried-over URLs never extend past their original TTL
+        timestamps = {f: now for f in ('url', 'audio_url', 'video_url') if cache_entry.get(f)}
+
+        # preserve complementary video/audio fields if an existing entry is still fresh
+        existing = cache.get(video_id)
+        ttl = srv_cfg['cache_ttl']
+        if isinstance(existing, dict) and isinstance(cache_entry, dict) and existing.get('service', service_name) == service_name:
+            existing_ts_map = existing.get('timestamps') if isinstance(existing.get('timestamps'), dict) else {}
+            fallback_ts = existing.get('timestamp', 0)
+            for field in ('url', 'audio_url', 'video_url'):
+                if field not in cache_entry and existing.get(field):
+                    f_ts = existing_ts_map.get(field, fallback_ts)
+                    if (ttl == 0) or ((now - f_ts) < ttl):
+                        cache_entry[field] = existing[field]
+                        timestamps[field] = f_ts
+                        if field == 'video_url' and existing.get('is_dash'):
+                            cache_entry['is_dash'] = True
+
+        if isinstance(existing, dict) and not cache_entry.get('duration') and existing.get('duration'):
+            cache_entry['duration'] = existing['duration']
+
+        if timestamps:
+            cache_entry['timestamps'] = timestamps
+
         cache[video_id] = cache_entry
 
-        replace_save_json(CACHE_PATH, cache, indent=2)
+        if replace_save_json(CACHE_PATH, cache, indent=2):
+            _CACHE_DATA = cache
+            _CACHE_MTIME = os.path.getmtime(CACHE_PATH) if os.path.exists(CACHE_PATH) else 0
 
 def invalidate_cached_url(video_id):
-    if not os.path.exists(CACHE_PATH):
-        return
+    global _CACHE_DATA, _CACHE_MTIME
+    video_id = normalize_cache_key(video_id)
     with _cache_file_lock:
         try:
-            with open(CACHE_PATH, 'r', encoding='utf-8') as f:
-                cache = json.load(f)
+            cache = _load_cache_locked()
             if video_id in cache:
+                cache = dict(cache)
                 del cache[video_id]
-                replace_save_json(CACHE_PATH, cache, indent=2)
+                if replace_save_json(CACHE_PATH, cache, indent=2):
+                    _CACHE_DATA = cache
+                    _CACHE_MTIME = os.path.getmtime(CACHE_PATH) if os.path.exists(CACHE_PATH) else 0
         except Exception:
             pass
 
 def purge_cdn_cache():
     """Purges CDN URL cache and wipes urlcache.json."""
+    global _CACHE_DATA, _CACHE_MTIME
     with _cache_file_lock:
         success = replace_save_json(CACHE_PATH, {}, indent=2)
         if not success:
             return False
+        _CACHE_DATA = {}
+        _CACHE_MTIME = os.path.getmtime(CACHE_PATH) if os.path.exists(CACHE_PATH) else 0
     log(_LOG_SRC, "CDN URL cache purged successfully.", "cache", type='S')
     return True
 

@@ -186,6 +186,31 @@ def main():
             utils.update_config_single_key('general', 'config_version', '1.3', add_to_top=True)
             cfg_version = (1, 3)
 
+        # v1.4: add audio proxy routes, format_audio default, and DIAL proxy mode setting
+        if cfg_version < (1, 4):
+            if config.has_section('proxy'):
+                if config.get('proxy', 'proxy_url_pattern_no_remux', fallback='').strip() == '/play-no-remux/{service}/{video_id}':
+                    utils.update_config_single_key('proxy', 'proxy_url_pattern_no_remux', '/no-remux/{service}/{video_id}')
+
+                for k, v in (
+                    ('proxy_url_pattern_audio', '/audio/{service}/{video_id}'),
+                    ('proxy_url_pattern_redirect_audio', '/redirect-audio/{service}/{video_id}'),
+                    ('proxy_url_pattern_proxy_audio', '/proxy-audio/{service}/{video_id}'),
+                    ('remux_use_internal_ts_muxer', 'yes')
+                ):
+                    if k not in config['proxy']:
+                        utils.update_config_single_key('proxy', k, v)
+
+            if config.has_section('services') and 'format_audio' not in config['services']:
+                utils.update_config_single_key('services', 'format_audio', 'ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba')
+
+            if config.has_section('dlna'):
+                if 'dial_mode' not in config['dlna']:
+                    utils.update_config_single_key('dlna', 'dial_mode', '')
+
+            utils.update_config_single_key('general', 'config_version', '1.4', add_to_top=True)
+            cfg_version = (1, 4)
+
         if cfg_version > old_cfg_version:
             utils.log(_LOG_SRC, f"Upgrade notice: Settings migrated, config_version set to {cfg_version[0]}.{cfg_version[1]}.", "init", level=2, type='S')
             config = utils.load_config(force_reload=True)
@@ -220,6 +245,7 @@ def main():
         print("==================================================")
 
         config = utils.load_config()
+        utils.refresh_library_proxy_urls()
 
         proxy_thread = threading.Thread(target=proxy.start_proxy, daemon=True)
         proxy_thread.start()

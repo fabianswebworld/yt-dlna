@@ -155,6 +155,7 @@
             playToPath += `/${safeTarget}`;
 
             const safeTitleJs = escapeHtml(title || '').replace(/'/g, "\\'");
+            const audioUrl = `${baseUrl}/audio/${service || 'auto'}/${safeTarget}`;
 
             return `
                 <div class="item-actions">
@@ -166,6 +167,8 @@
                     <span class="sep">|</span>
                     <a href="${downloadUrl || proxyUrl}" class="action-link" target="_blank" title="Proxy redirect to CDN URL, right-click to 'Save as...'">Download</a>
                     <span class="sep">|</span>
+                    <a href="${audioUrl}" class="action-link" target="_blank" title="Play or download audio-only stream">Audio only</a>
+                    <span class="sep">|</span>
                     <a href="${webUrl || targetUrl}" class="action-link" target="_blank" title="View original video webpage">Web Page</a>
                 </div>
             `;
@@ -174,7 +177,7 @@
         function renderCustomHierarchy(nodes, parentMode, isRoot = true) {
             if (!nodes || nodes.length === 0) return '';
             let html = '';
-            const resolvingModes = ['default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts', 'no-remux', 'redirect-no-remux', 'proxy-no-remux'];
+            const resolvingModes = ['default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts', 'no-remux', 'redirect-no-remux', 'proxy-no-remux', 'audio', 'redirect-audio', 'proxy-audio'];
 
             nodes.forEach((node, idx) => {
                 const name = escapeHtml(node.name || node.url || 'Untitled');
@@ -197,7 +200,8 @@
                         else if (mode === 'remux_mp4') proxyUrl = `${baseUrl}/remux/mp4/${service}/${safeTarget}`;
                         else if (mode === 'remux_ts') proxyUrl = `${baseUrl}/remux/ts/${service}/${safeTarget}`;
                         else proxyUrl = `${baseUrl}/${mode}/${service}/${safeTarget}`;
-                        downloadUrl = `${baseUrl}/redirect/${service}/${safeTarget}`;
+                        const isAudio = ['audio', 'redirect-audio', 'proxy-audio'].includes(mode);
+                        downloadUrl = `${baseUrl}/${isAudio ? 'redirect-audio' : 'redirect'}/${service}/${safeTarget}`;
                         actionsHtml = buildActionsHtml(targetUrl, service, mode, proxyUrl, downloadUrl, targetUrl, node.name);
                     } else if (mode === 'direct') {
                         proxyUrl = targetUrl;
@@ -285,12 +289,13 @@
                         return;
                     }
 
+                    const plMode = data.mode || 'default';
                     listEl.innerHTML = items.map(item => `
                         <div class="playlist-view-item">
                             <div class="item-main">
                                 <a href="${item.proxy_url}" target="_blank" title="Play (with selected proxy mode)">${escapeHtml(item.title)}</a>
                             </div>
-                            ${buildActionsHtml(item.id, item.service, 'default', item.proxy_url, item.download_url, item.web_url, item.title)}
+                            ${buildActionsHtml(item.id, item.service, plMode, item.proxy_url, item.download_url, item.web_url, item.title)}
                         </div>
                     `).join('');
                 }

@@ -17,7 +17,7 @@ import urllib.request
 import re
 import uuid
 import requests
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import utils
 import sync
 
@@ -44,6 +44,9 @@ _active_lounge_session = None
 SSDP_PORT = 1900
 SSDP_ADDR = "239.255.255.250"
 
+# maximum concurrent HTTP connections handled by the DLNA server
+MAX_DLNA_CONNECTIONS = 32
+
 # Unique Device Name (UDN) UUID; auto-generated if missing in config
 UUID = config.get('dlna', 'uuid', fallback='').strip()
 if not UUID:
@@ -54,15 +57,54 @@ if not UUID:
     except Exception as e:
         utils.log(_LOG_SRC, f"Failed to persist DLNA server UDN to config: {e}", level=2, type='W')
 
-# Screen ID for DIAL / Cast pairing; auto-generated if missing
-DIAL_SCREEN_ID = config.get('dlna', 'dial_screen_id', fallback='').strip()
-if not DIAL_SCREEN_ID:
-    DIAL_SCREEN_ID = str(uuid.uuid4())
+# Unique Device Name (UDN) UUID for DIAL receiver; auto-generated if missing
+DIAL_UUID = config.get('dlna', 'dial_uuid', fallback='').strip()
+if not DIAL_UUID:
+    DIAL_UUID = f"uuid:{uuid.uuid4()}"
     try:
-        utils.update_config_single_key('dlna', 'dial_screen_id', DIAL_SCREEN_ID)
-        utils.log(_LOG_SRC, f"Generated and saved new DIAL Screen ID: {DIAL_SCREEN_ID}", level=4)
+        utils.update_config_single_key('dlna', 'dial_uuid', DIAL_UUID)
+        utils.log(_LOG_SRC, f"Generated and saved new DIAL receiver UDN: {DIAL_UUID}", level=4)
     except Exception as e:
-        utils.log(_LOG_SRC, f"Failed to persist DIAL Screen ID to config: {e}", level=2, type='W')
+        utils.log(_LOG_SRC, f"Failed to persist DIAL receiver UDN to config: {e}", level=2, type='W')
+
+# Screen ID and secret for DIAL / Cast pairing; minted via YouTube Lounge API if missing
+DIAL_SCREEN_ID = config.get('dlna', 'dial_screen_id', fallback='').strip()
+DIAL_SCREEN_ID_SECRET = config.get('dlna', 'dial_screen_id_secret', fallback='').strip()
+
+def ensure_dial_screen(force_refresh=False):
+    """Ensures a valid YouTube-issued (screenId, screenIdSecret) pair is loaded and persisted."""
+    global DIAL_SCREEN_ID, DIAL_SCREEN_ID_SECRET
+    if not utils.load_config().getboolean('dlna', 'enable_dial_server', fallback=True):
+        return False
+    with _lounge_session_lock:
+        if not force_refresh and DIAL_SCREEN_ID and DIAL_SCREEN_ID_SECRET:
+            return True
+        try:
+            resp = requests.get(
+                "https://www.youtube.com/api/lounge/pairing/generate_screen_id",
+                params={'enable_screen_id_secret_generation': 'true'},
+                timeout=8
+            )
+            if resp.status_code != 200:
+                utils.log(_LOG_SRC, f"Failed to mint DIAL screen ID/secret (HTTP {resp.status_code})", "dial", level=2, type='W')
+                return False
+            data = resp.json()
+            new_id = str(data.get('screenId', '')).strip()
+            new_secret = str(data.get('screenIdSecret', '')).strip()
+            if not new_id or not new_secret:
+                utils.log(_LOG_SRC, f"Invalid DIAL screen response from YouTube: {resp.text[:200]}", "dial", level=2, type='W')
+                return False
+            DIAL_SCREEN_ID = new_id
+            DIAL_SCREEN_ID_SECRET = new_secret
+            utils.update_config_single_key('dlna', 'dial_screen_id', DIAL_SCREEN_ID)
+            utils.update_config_single_key('dlna', 'dial_screen_id_secret', DIAL_SCREEN_ID_SECRET)
+            utils.log(_LOG_SRC, f"Minted and saved new DIAL Screen ID: {DIAL_SCREEN_ID}", "dial", level=4)
+            return True
+        except Exception as e:
+            utils.log(_LOG_SRC, f"Failed to mint DIAL screen ID/secret: {e}", "dial", level=2, type='W')
+            return False
+
+ensure_dial_screen()
 
 # ==============================================================================
 # --- UPnP XML definitions (device description & SCPD schemas) ---
@@ -84,14 +126,14 @@ def get_device_desc(is_dial=False):
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <device>
     <deviceType>urn:schemas-upnp-org:device:tvdevice:1</deviceType>
-    <friendlyName>{DIAL_FRIENDLY_NAME}</friendlyName>
+    <friendlyName>{utils.xml_escape(DIAL_FRIENDLY_NAME)}</friendlyName>
     <manufacturer>fabianswebworld</manufacturer>
     <manufacturerURL>https://github.com/fabianswebworld</manufacturerURL>
     <modelDescription>yt-dlna DIAL Receiver</modelDescription>
     <modelName>yt-dlna</modelName>
     <modelNumber>{utils.__version__}</modelNumber>
     <modelURL>https://github.com/fabianswebworld/yt-dlna</modelURL>
-    <UDN>{UUID}</UDN>
+    <UDN>{DIAL_UUID}</UDN>
     <serviceList>
       <service>
         <serviceType>urn:dial-multiscreen-org:service:dial:1</serviceType>
@@ -260,12 +302,20 @@ def build_custom_item_xml(node, item_id, parent_id, proxy_base, parent_mode):
         target_url = node.get('url', '')
         service = node.get('service') or 'auto'
         safe_target = urllib.parse.quote(target_url, safe='')
+        dur_attr = ""
 
-        resolving_modes = {'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts'}
+        resolving_modes = {
+            'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts',
+            'no-remux', 'redirect-no-remux', 'proxy-no-remux',
+            'audio', 'redirect-audio', 'proxy-audio'
+        }
 
         if mode in resolving_modes:
             config = utils.load_config()
             remux_to_ts = config.get('proxy', 'remux_target_format', fallback='ts').strip().lower() == 'ts'
+            cached = utils.get_cached_url(target_url, service_name=service)
+            dur = utils.format_duration_dlna(cached.get('duration')) if isinstance(cached, dict) else ""
+            dur_attr = f' duration="{dur}"' if dur else ""
 
             if mode == 'default':
                 proxy_url = f"{proxy_base}/play/{service}/{safe_target}"
@@ -276,15 +326,22 @@ def build_custom_item_xml(node, item_id, parent_id, proxy_base, parent_mode):
             else:
                 proxy_url = f"{proxy_base}/{mode}/{service}/{safe_target}"
 
+            is_audio_mode = mode in ('audio', 'redirect-audio', 'proxy-audio')
             is_ts = (mode == 'remux_ts') or (mode in ('remux', 'default') and remux_to_ts)
-            if is_ts:
+
+            if is_audio_mode:
+                mime = "audio/mp4"
+                proto = "http-get:*:audio/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                upnp_class = "object.item.audioItem.musicTrack"
+            elif is_ts:
+                op_flag = "11" if config.getboolean('proxy', 'remux_use_internal_ts_muxer', fallback=True) else "00"
                 mime = "video/mpeg"
-                proto = "http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_HD_EU;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                proto = f"http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_HD_EU;DLNA.ORG_OP={op_flag};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                upnp_class = "object.item.videoItem.movie"
             else:
                 mime = "video/mp4"
                 proto = "http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
-
-            upnp_class = "object.item.videoItem.movie"
+                upnp_class = "object.item.videoItem.movie"
 
         elif mode == 'direct':
             proxy_url = target_url
@@ -322,7 +379,7 @@ def build_custom_item_xml(node, item_id, parent_id, proxy_base, parent_mode):
         <item id="{item_id}" parentID="{parent_id}" restricted="1">
             <dc:title>{name}</dc:title>
             <upnp:class>{upnp_class}</upnp:class>
-            <res protocolInfo="{proto}">{proxy_url}</res>
+            <res protocolInfo="{proto}"{dur_attr}>{proxy_url}</res>
         </item>"""
 
 # ==============================================================================
@@ -410,7 +467,8 @@ def send_soap_action(control_url, service_type, action_name, args_dict):
         raise Exception(f"Renderer rejected SOAP action (HTTP {e.code}): {fault[:1000]}")
 
 def play_to_renderer(renderer_key, video_url_or_id, service='auto', mode='default'):
-    """Sends SetAVTransportURI and Play commands to play a video stream on a TV."""
+    """Sends SetAVTransportURI and Play commands to play a video or audio stream on a renderer."""
+    is_audio_mode = mode in ('audio', 'redirect-audio', 'proxy-audio')
     renderer = resolve_target_renderer(renderer_key)
     if not renderer:
         raise Exception("No active DLNA/UPnP MediaRenderer found on local network.")
@@ -420,14 +478,44 @@ def play_to_renderer(renderer_key, video_url_or_id, service='auto', mode='defaul
         raise Exception(f"Renderer '{renderer.get('name')}' lacks AVTransport control URL.")
 
     # construct the proxy stream URI
+    config = utils.load_config()
     proxy_base = utils.get_stream_base_url()
     safe_target = urllib.parse.quote(video_url_or_id, safe='')
     service_name = service or 'auto'
+    upnp_class = "object.item.videoItem.movie"
+    op_flag = "01"
+
+    resolving_modes = {
+        'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts',
+        'no-remux', 'redirect-no-remux', 'proxy-no-remux',
+        'audio', 'redirect-audio', 'proxy-audio'
+    }
+
+    # pre-resolve metadata (title, duration, is_dash) so SetAVTransportURI gets accurate DIDL-Lite
+    cached = utils.get_cached_url(video_url_or_id, service_name=service_name)
+    if mode in resolving_modes and (not isinstance(cached, dict) or 'duration' not in cached):
+        try:
+            import proxy
+            cached, _ = proxy.resolve_cdn_url(
+                video_url_or_id,
+                service_name=service_name,
+                force_dash=(mode in ('remux', 'remux_ts', 'remux_mp4')),
+                force_no_dash=(mode in ('no-remux', 'redirect-no-remux', 'proxy-no-remux')),
+                force_audio=is_audio_mode,
+            )
+        except Exception as e:
+            utils.log(_LOG_SRC, f"Pre-resolve before Play-To failed for '{utils.short(video_url_or_id)}': {e}", level=2, type='W')
+
+    enable_remux = config.getboolean('proxy', 'enable_remux', fallback=False)
+    remux_to_ts = config.get('proxy', 'remux_target_format', fallback='ts').strip().lower() == 'ts'
+    internal_ts = config.getboolean('proxy', 'remux_use_internal_ts_muxer', fallback=True)
+    is_dash_cached = isinstance(cached, dict) and cached.get('is_dash', False)
 
     if mode in ('remux', 'remux_ts'):
         route = f"/remux/ts/{service_name}/{safe_target}"
         mime = "video/mpeg"
         pn = "DLNA.ORG_PN=AVC_TS_HD_EU;"
+        op_flag = "11" if internal_ts else "00"
     elif mode == 'remux_mp4':
         route = f"/remux/mp4/{service_name}/{safe_target}"
         mime = "video/mp4"
@@ -436,10 +524,20 @@ def play_to_renderer(renderer_key, video_url_or_id, service='auto', mode='defaul
         route = f"/proxy-no-remux/{service_name}/{safe_target}"
         mime = "video/mp4"
         pn = ""
+    elif mode in ('audio', 'redirect-audio', 'proxy-audio'):
+        route = f"/proxy-audio/{service_name}/{safe_target}"
+        mime = "audio/mp4"
+        pn = ""
+        upnp_class = "object.item.audioItem.musicTrack"
     elif mode in ('default', 'redirect'):
         route = f"/proxy/{service_name}/{safe_target}"
-        mime = "video/mp4"
-        pn = ""
+        if enable_remux and remux_to_ts and is_dash_cached:
+            mime = "video/mpeg"
+            pn = "DLNA.ORG_PN=AVC_TS_HD_EU;"
+            op_flag = "11" if internal_ts else "00"
+        else:
+            mime = "video/mp4"
+            pn = ""
     else:
         route = f"/{mode}/{service_name}/{safe_target}"
         mime = "video/mp4"
@@ -447,23 +545,24 @@ def play_to_renderer(renderer_key, video_url_or_id, service='auto', mode='defaul
 
     stream_uri = f"{proxy_base}{route}"
 
-    # check if video title is already cached in urlcache.json, else use ID/URL
-    cached = utils.get_cached_url(video_url_or_id, service_name=service_name)
-    if cached and cached.get('title'):
+    if isinstance(cached, dict) and cached.get('title'):
         display_title = cached['title']
     elif video_url_or_id.startswith('http'):
         domain = urllib.parse.urlparse(video_url_or_id).netloc.replace('www.', '')
-        display_title = f"{domain} Video"
+        display_title = f"{domain} Audio" if is_audio_mode else f"{domain} Video"
     else:
-        display_title = f"Video {video_url_or_id}"
+        display_title = f"Audio {video_url_or_id}" if is_audio_mode else f"Video {video_url_or_id}"
+
+    dur = utils.format_duration_dlna(cached.get('duration')) if isinstance(cached, dict) else ""
+    dur_attr = f' duration="{dur}"' if dur else ""
 
     didl_metadata = (
         f'<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
         f'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
         f'<item id="1" parentID="0" restricted="1">'
         f'<dc:title>{utils.xml_escape(display_title)}</dc:title>'
-        f'<upnp:class>object.item.videoItem.movie</upnp:class>'
-        f'<res protocolInfo="http-get:*:{mime}:{pn}DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">{stream_uri}</res>'
+        f'<upnp:class>{upnp_class}</upnp:class>'
+        f'<res protocolInfo="http-get:*:{mime}:{pn}DLNA.ORG_OP={op_flag};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"{dur_attr}>{stream_uri}</res>'
         f'</item></DIDL-Lite>'
     )
 
@@ -509,7 +608,7 @@ def play_to_renderer(renderer_key, video_url_or_id, service='auto', mode='defaul
 # --- DIAL/Cast Lounge pairing and message bus listener ---
 # ==============================================================================
 
-def start_lounge_listener(pairing_code):
+def start_lounge_listener(pairing_code, _retried=False):
     """Registers pairing code with YouTube Cast Lounge and listens for video playback events."""
     global _active_lounge_session
     session_id = str(uuid.uuid4())
@@ -517,6 +616,9 @@ def start_lounge_listener(pairing_code):
         _active_lounge_session = session_id
 
     try:
+        if not ensure_dial_screen():
+            return
+
         utils.log(_LOG_SRC, f"Initiating DIAL/Cast Lounge pairing with code: {pairing_code[:8]}...", "dial")
         
         # obtain Lounge token for our DIAL_SCREEN_ID
@@ -524,12 +626,18 @@ def start_lounge_listener(pairing_code):
         token_resp = requests.post(token_url, data={'screen_ids': DIAL_SCREEN_ID}, timeout=8)
         if token_resp.status_code != 200:
             utils.log(_LOG_SRC, f"Lounge token request failed (HTTP {token_resp.status_code}): {token_resp.text}", "dial", level=1, type='E')
+            if not _retried and token_resp.status_code in (401, 403) and ensure_dial_screen(force_refresh=True):
+                utils.log(_LOG_SRC, "Minted fresh DIAL screen ID/secret; retrying pairing...", "dial")
+                return start_lounge_listener(pairing_code, _retried=True)
             return
 
         token_data = token_resp.json()
         screens = token_data.get('screens', [])
         if not screens:
             utils.log(_LOG_SRC, "No screens returned by Lounge token service", "dial", level=2, type='W')
+            if not _retried and ensure_dial_screen(force_refresh=True):
+                utils.log(_LOG_SRC, "Minted fresh DIAL screen ID/secret; retrying pairing...", "dial")
+                return start_lounge_listener(pairing_code, _retried=True)
             return
 
         lounge_token = screens[0].get('loungeToken')
@@ -545,10 +653,18 @@ def start_lounge_listener(pairing_code):
             'screen_name': DIAL_FRIENDLY_NAME,
             'lounge_token': lounge_token,
             'access_type': 'permanent',
-            'app': 'yt-dlna'
+            'app': 'yt-dlna',
+            'screenIdSecret': DIAL_SCREEN_ID_SECRET,
+            'enforce_screen_id_secret_validation': 'true'
         }
         reg_resp = requests.post(register_url, data=reg_payload, timeout=8)
-        utils.log(_LOG_SRC, f"Registered pairing code with YouTube Lounge (HTTP {reg_resp.status_code})", "dial", type='S')
+        if reg_resp.status_code == 200:
+            utils.log(_LOG_SRC, f"Registered pairing code with YouTube Lounge (HTTP {reg_resp.status_code})", "dial", type='S')
+        else:
+            utils.log(_LOG_SRC, f"YouTube Lounge rejected pairing registration (HTTP {reg_resp.status_code})", "dial", level=1, type='E')
+            if not _retried and reg_resp.status_code in (401, 403) and ensure_dial_screen(force_refresh=True):
+                utils.log(_LOG_SRC, "Minted fresh DIAL screen ID/secret; retrying pairing...", "dial")
+                return start_lounge_listener(pairing_code, _retried=True)
 
         # bind to Lounge message bus and listen for video events
         bind_url = "https://www.youtube.com/api/lounge/bc/bind"
@@ -564,6 +680,8 @@ def start_lounge_listener(pairing_code):
             'name': DIAL_FRIENDLY_NAME,
             'id': DIAL_SCREEN_ID,
             'loungeIdToken': lounge_token,
+            'screenIdSecret': DIAL_SCREEN_ID_SECRET,
+            'enforce_screen_id_secret_validation': 'true',
             'VER': '8',
             'v': '2',
             'RID': '0',
@@ -577,6 +695,9 @@ def start_lounge_listener(pairing_code):
         m_gsession = re.search(r'\[\s*\d+\s*,\s*\[\s*"S"\s*,\s*"([^"]+)"', init_resp.text)
         if not m_sid:
             utils.log(_LOG_SRC, f"Could not extract Lounge SID: {init_resp.text[:200]}", "dial", level=2, type='W')
+            if not _retried and (init_resp.status_code in (401, 403) or "screen id secret" in init_resp.text.lower()) and ensure_dial_screen(force_refresh=True):
+                utils.log(_LOG_SRC, "Minted fresh DIAL screen ID/secret; retrying pairing...", "dial")
+                return start_lounge_listener(pairing_code, _retried=True)
             return
 
         sid = m_sid.group(1)
@@ -608,6 +729,8 @@ def start_lounge_listener(pairing_code):
             'app': 'yt-dlna',
             'id': DIAL_SCREEN_ID,
             'loungeIdToken': lounge_token,
+            'screenIdSecret': DIAL_SCREEN_ID_SECRET,
+            'enforce_screen_id_secret_validation': 'true',
             'SID': sid,
             'RID': 'rpc',
             'AID': '0',
@@ -622,7 +745,6 @@ def start_lounge_listener(pairing_code):
 
         last_played_id = None
         disconnected_at = None
-        clean_uuid = UUID.replace('uuid:', '')
 
         with requests.get(bind_url, params=poll_params, headers=headers, stream=True, timeout=120) as stream_resp:
             for line in stream_resp.iter_lines():
@@ -650,7 +772,7 @@ def start_lounge_listener(pairing_code):
                             requests.post(bind_url, params=r_params, data={
                                 'count': 1, 'ofs': 1,
                                 'req0__sc': 'discoveryDeviceIdResponse',
-                                'req0_discoveryDeviceId': UUID
+                                'req0_discoveryDeviceId': DIAL_UUID
                             }, headers=headers, timeout=5)
                             utils.log(_LOG_SRC, "Verified receiver identity with YouTube Lounge.", "dial", level=4)
                         except Exception: pass
@@ -686,10 +808,11 @@ def start_lounge_listener(pairing_code):
                     vid = m_vid.group(1)
                     if vid != last_played_id:
                         last_played_id = vid
-                        utils.log(_LOG_SRC, f"DIAL Lounge event received: videoId '{vid}'. Playing to DLNA renderer...", "dial", type='S')
+                        dial_mode = utils.load_config().get('dlna', 'dial_mode', fallback='').strip().lower() or 'default'
+                        utils.log(_LOG_SRC, f"DIAL Lounge event received: videoId '{vid}'. Playing to DLNA renderer (mode: {dial_mode})...", "dial", type='S')
                         def run_background_play_to():
                             try:
-                                play_to_renderer('default-renderer', vid, 'youtube', 'default')
+                                play_to_renderer('default-renderer', vid, 'youtube', dial_mode)
                             except Exception as e:
                                 utils.log(_LOG_SRC, f"Play-To failed: {e}", level=1, type='E')
                         threading.Thread(target=run_background_play_to, daemon=True).start()
@@ -703,6 +826,7 @@ def start_lounge_listener(pairing_code):
 # ==============================================================================
 # --- HTTP request handler (UPnP / DLNA endpoints) ---
 # ==============================================================================
+
 class DLNAHandler(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -734,6 +858,8 @@ class DLNAHandler(BaseHTTPRequestHandler):
             # check if playlist is enabled
             active_configs = utils.get_playlists_config()
             enabled_titles = [pl['title'] for pl in active_configs if pl.get('enabled', True)]
+            custom_configs = utils.get_custom_playlists_registry()
+            enabled_titles.extend(r['name'] for r in custom_configs if r.get('enabled', True))
 
             if target_pl and target_pl not in enabled_titles:
                 utils.log(_LOG_SRC, f"Ignored sync request for disabled playlist: {target_pl}", level=2, type='W')
@@ -744,7 +870,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
             utils.log(_LOG_SRC, f"Refresh stream triggered for '{target_pl or 'all'}'. Launching background sync...")
             trigger_sync(target_pl)
 
-            dummy_path = os.path.join("assets", "dummy.mp3")
+            dummy_path = os.path.join(utils.SCRIPT_DIR, "assets", "dummy.mp3")
             if os.path.exists(dummy_path):
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/mpeg")
@@ -780,6 +906,7 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
         # --- DIAL Receiver description (dd.xml) ---
         elif self.path == "/dd.xml":
+            utils.log(_LOG_SRC, f"DIAL GET {self.path} from {self.client_address[0]}", "dial", level=4)
             desc_content = get_device_desc(is_dial=True).encode('utf-8')
             self.send_response(200)
             self.send_header("CONTENT-TYPE", "text/xml; charset=\"utf-8\"")
@@ -807,6 +934,8 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
         # --- DIAL YouTube app (Cast V1) status query ---
         elif self.path.startswith("/apps/YouTube"):
+            utils.log(_LOG_SRC, f"DIAL GET {self.path} from {self.client_address[0]}", "dial", level=4)
+            ensure_dial_screen()
             state_body = (
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
                 '<service xmlns="urn:dial-multiscreen-org:schemas:dial">\n'
@@ -903,8 +1032,9 @@ class DLNAHandler(BaseHTTPRequestHandler):
 
             # direct video ID passed
             if video_id:
-                utils.log(_LOG_SRC, f"DIAL cast received for video: '{video_id}'. Playing to UPnP renderer...", "dial", type='S')
-                threading.Thread(target=play_to_renderer, args=('default', video_id, 'youtube', 'default'), daemon=True).start()
+                dial_mode = utils.load_config().get('dlna', 'dial_mode', fallback='').strip().lower() or 'default'
+                utils.log(_LOG_SRC, f"DIAL cast received for video: '{video_id}'. Playing to UPnP renderer (mode: {dial_mode})...", "dial", type='S')
+                threading.Thread(target=play_to_renderer, args=('default', video_id, 'youtube', dial_mode), daemon=True).start()
 
             # modern YouTube Lounge pairing code passed
             elif pairing_code:
@@ -1107,8 +1237,14 @@ class DLNAHandler(BaseHTTPRequestHandler):
                         if requested_folder in library:
                             pl_data = library[requested_folder]
                             items = pl_data.get('items', []) if isinstance(pl_data, dict) else pl_data
+                            pl_service = pl_data.get('service', 'auto') if isinstance(pl_data, dict) else 'auto'
                             config = utils.load_config()
+                            enable_remux = config.getboolean('proxy', 'enable_remux', fallback=False)
                             remux_to_ts = config.get('proxy', 'remux_target_format', fallback='ts').strip().lower() == 'ts'
+                            internal_ts = config.getboolean('proxy', 'remux_use_internal_ts_muxer', fallback=True)
+                            srv_cfg = utils.get_service_config(pl_service)
+                            srv_has_dash = bool(srv_cfg.get('format_dash'))
+
                             for idx, entry in enumerate(items):
                                 v_id = entry.get('id')
                                 proxy_url = entry.get('proxy_url')
@@ -1130,19 +1266,41 @@ class DLNAHandler(BaseHTTPRequestHandler):
                                 dur = utils.format_duration_dlna(entry.get('duration'))
                                 dur_attr = f' duration="{dur}"' if dur else ""
 
-                                is_remux = "/remux/" in proxy_url or entry.get('is_dash', False)
+                                is_audio_item = any(p in proxy_url for p in ("/play-audio/", "/redirect-audio/", "/proxy-audio/", "/audio/"))
+                                is_no_remux_item = any(p in proxy_url for p in ("/play-no-remux/", "/redirect-no-remux/", "/proxy-no-remux/", "/no-remux/"))
 
-                                if is_remux and remux_to_ts:
-                                    mime = "video/mpeg"
-                                    proto = "http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_HD_EU;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                                if is_audio_item:
+                                    upnp_class = "object.item.audioItem.musicTrack"
+                                    proto = "http-get:*:audio/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
                                 else:
-                                    mime = "video/mp4"
-                                    proto = "http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                                    upnp_class = "object.item.videoItem.movie"
+                                    if "/remux/mp4/" in proxy_url or is_no_remux_item:
+                                        is_ts = False
+                                    elif "/remux/ts/" in proxy_url:
+                                        is_ts = True
+                                    elif "/remux/" in proxy_url:
+                                        is_ts = remux_to_ts
+                                    else:
+                                        # default route (/play/...)
+                                        if enable_remux and remux_to_ts:
+                                            cached = utils.get_cached_url(v_id, service_name=pl_service)
+                                            if isinstance(cached, dict):
+                                                is_ts = cached.get('is_dash', False)
+                                            else:
+                                                is_ts = srv_has_dash
+                                        else:
+                                            is_ts = False
+
+                                    if is_ts:
+                                        op_flag = "11" if internal_ts else "00"
+                                        proto = f"http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_HD_EU;DLNA.ORG_OP={op_flag};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+                                    else:
+                                        proto = "http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 
                                 all_items.append(f"""
                                 <item id="{v_id}" parentID="{obj_id}" restricted="1">
                                     <dc:title>{title}</dc:title>{creator_tags}
-                                    <upnp:class>object.item.videoItem.movie</upnp:class>
+                                    <upnp:class>{upnp_class}</upnp:class>
                                     <res protocolInfo="{proto}"{dur_attr}>{proxy_url}</res>
                                 </item>""")
 
@@ -1254,7 +1412,7 @@ def run_ssdp_beacon():
                 f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
                 f"NT: {DIAL_ST}\r\n"
                 f"NTS: ssdp:alive\r\n"
-                f"USN: {UUID}::{DIAL_ST}\r\n"
+                f"USN: {DIAL_UUID}::{DIAL_ST}\r\n"
                 f"LOCATION: {location_dial}\r\n"
                 f"CACHE-CONTROL: max-age=1800\r\n"
                 f"SERVER: {SERVER_STRING}\r\n"
@@ -1299,7 +1457,8 @@ def run_ssdp_listener():
                 msg_lower = message.lower()
                 
                 # handle DIAL queries
-                if "service:dial:1" in msg_lower and dial_enabled:
+                if ("service:dial:1" in msg_lower or DIAL_UUID.lower() in msg_lower) and dial_enabled:
+                    utils.log(_LOG_SRC, f"DIAL M-SEARCH from {addr[0]}", "dial", level=4)
                     dial_response = (
                         f"HTTP/1.1 200 OK\r\n"
                         f"CACHE-CONTROL: max-age=1800\r\n"
@@ -1308,7 +1467,7 @@ def run_ssdp_listener():
                         f"LOCATION: {location_dial}\r\n"
                         f"SERVER: {SERVER_STRING}\r\n"
                         f"ST: {DIAL_ST}\r\n"
-                        f"USN: {UUID}::{DIAL_ST}\r\n"
+                        f"USN: {DIAL_UUID}::{DIAL_ST}\r\n"
                         f"BOOTID.UPNP.ORG: 1\r\n"
                         f"CONTENT-LENGTH: 0\r\n\r\n"
                     ).encode('utf-8')
@@ -1455,6 +1614,28 @@ def run_renderer_scanner():
 # --- server lifecycle initialization ---
 # ==============================================================================
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTP Server with a hard cap on concurrent connections."""
+    daemon_threads = True
+    _conn_semaphore = threading.BoundedSemaphore(MAX_DLNA_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._conn_semaphore.acquire(blocking=False):
+            utils.log(_LOG_SRC, f"Connection limit reached; dropping DLNA request from {client_address[0]}", level=2, type='W')
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
+
 def start_dlna():
     """Unified entrypoint launching discovery threads and blocking HTTP server."""
     # fire background SSDP NOTIFY beacon broadcast loop
@@ -1467,7 +1648,7 @@ def start_dlna():
     threading.Thread(target=run_renderer_scanner, daemon=True).start()
     
     # start main blocking HTTP server loop for DLNA requests
-    server = HTTPServer((DLNA_IP, DLNA_PORT), DLNAHandler)
+    server = BoundedThreadingHTTPServer((DLNA_IP, DLNA_PORT), DLNAHandler)
     server.serve_forever()
 
 if __name__ == "__main__":

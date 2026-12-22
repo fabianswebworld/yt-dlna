@@ -17,9 +17,9 @@ import proxy
 
 _LOG_SRC = __name__
 
-# thread-safe locks for playlist processing and database file writing
+# thread-safe lock for playlist processing (database file writing uses
+# shared lock from utils._file_lock since v1.4.0)
 _sync_lock = threading.Lock()
-_file_lock = threading.Lock()
 _currently_syncing = set()
 
 def is_busy():
@@ -56,7 +56,9 @@ def run_sync(targets=None):
 
         folder_name = pl['title']
         service_name = pl['service']
+        pl_mode = pl.get('mode', 'default')
         current_pl_interval = int(pl.get('sync_interval', global_interval))
+        active_pattern = utils.get_mode_url_pattern(pl_mode)
 
         # smart target matching: skip playlist if targets specified and matches neither title nor service
         if target_list:
@@ -139,14 +141,6 @@ def run_sync(targets=None):
                             else:
                                 v_id = entry.get('id') or 'unknown'
 
-                        encoded_v_id = urllib.parse.quote(str(v_id), safe='')
-                        
-                        target_route = (url_pattern
-                                        .replace('{service}', service_name)
-                                        .replace('{video_id}', encoded_v_id))
-                        if not target_route.startswith('/'):
-                            target_route = '/' + target_route
-
                         raw_title = entry.get('title', 'Unknown Video')
                         clean_title = raw_title.replace('\\"', '"').replace('\\', '')
                         
@@ -161,7 +155,7 @@ def run_sync(targets=None):
                             "channel": channel_name,
                             "duration": duration_sec,
                             "upload_date": upload_date,
-                            "proxy_url": f"{base_url}{target_route}",
+                            "proxy_url": utils.build_proxy_url(v_id, service_name=service_name, mode=pl_mode, base_url=base_url),
                             "web_url": web_url
                         }
                         if pl_idx is not None:
@@ -192,11 +186,13 @@ def run_sync(targets=None):
                 if precache_enabled and video_list:
                     try:
                         v_ids = [item['id'] for item in video_list]
+                        is_audio_pl = pl_mode in ('audio', 'redirect-audio', 'proxy-audio') or any(p in active_pattern for p in ('/play-audio/', '/redirect-audio/', '/proxy-audio/', '/audio/'))
                         utils.log(_LOG_SRC, f"Pre-caching '{folder_name}'...", "cache")
                         proxy.resolve_cdn_urls_batch(
                             v_ids, 
                             service_name=service_name, 
-                            min_remaining_ttl=current_pl_interval
+                            min_remaining_ttl=current_pl_interval,
+                            force_audio=is_audio_pl
                         )
                         utils.log(_LOG_SRC, f"CDN URL cache updated for playlist '{folder_name}'.", "cache", type='S')
                     except Exception as e:
@@ -270,7 +266,12 @@ def run_sync(targets=None):
 
                 nodes_to_check = cpl_data if isinstance(cpl_data, list) else cpl_data.get('children', [])
                 root_mode = (cpl_data.get('mode') if isinstance(cpl_data, dict) else None) or 'default'
-                resolving_modes = {'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts'}
+                resolving_modes = {
+                    'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts',
+                    'no-remux', 'redirect-no-remux', 'proxy-no-remux',
+                    'audio', 'redirect-audio', 'proxy-audio'
+                }
+                audio_modes = {'audio', 'redirect-audio', 'proxy-audio'}
 
                 items_by_service = {}
 
@@ -282,14 +283,15 @@ def run_sync(targets=None):
                             item_mode = n.get('mode') or current_mode
                             if item_mode in resolving_modes and n.get('url'):
                                 srv = n.get('service') or 'auto'
-                                items_by_service.setdefault(srv, []).append(n['url'])
+                                is_audio = item_mode in audio_modes
+                                items_by_service.setdefault((srv, is_audio), []).append(n['url'])
 
                 collect_resolving(nodes_to_check, root_mode)
 
                 if items_by_service:
                     utils.log(_LOG_SRC, f"Pre-caching Custom Playlist '{cpl_name}'...", "cache")
-                    for srv, urls in items_by_service.items():
-                        proxy.resolve_cdn_urls_batch(urls, service_name=srv, min_remaining_ttl=global_interval)
+                    for (srv, is_audio), urls in items_by_service.items():
+                        proxy.resolve_cdn_urls_batch(urls, service_name=srv, min_remaining_ttl=global_interval, force_audio=is_audio)
                     utils.log(_LOG_SRC, f"CDN URL cache updated for Custom Playlist '{cpl_name}'.", "cache", type='S')
 
             except Exception as e:
@@ -301,8 +303,8 @@ def run_sync(targets=None):
             utils.log(_LOG_SRC, "CDN URL cache updated.", "cache", type='S')
 
 def rename_playlist_data(old_name, new_name):
-    """Renames a playlist key in playlists.json using the internal file lock."""
-    with _file_lock:
+    """Renames a playlist key in playlists.json using the shared library file lock."""
+    with utils._file_lock:
         library = utils.get_library(force_reload=True)
         if old_name in library:
             library[new_name] = library.pop(old_name)

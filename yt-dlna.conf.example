@@ -8,7 +8,7 @@
 
 [general]
 # configuration file schema version
-config_version = 1.3
+config_version = 1.4
 
 # logging verbosity
 # 0: quiet, 1: errors, 2: warnings, 3: info (default), 4: verbose, 5: debug
@@ -53,13 +53,25 @@ proxy_url_pattern_remux_ts = /remux/ts/{service}/{video_id}
 # otherwise enabled and indicated by remux_threshold:
 
 # will use operating mode defined by 'mode' setting, but never remux
-proxy_url_pattern_no_remux = /play-no-remux/{service}/{video_id}
+proxy_url_pattern_no_remux = /no-remux/{service}/{video_id}
 
 # will enforce redirect mode and never remux
 proxy_url_pattern_redirect_no_remux = /redirect-no-remux/{service}/{video_id}
 
 # will enforce proxy mode and never remux
 proxy_url_pattern_proxy_no_remux = /proxy-no-remux/{service}/{video_id}
+
+# the following routes enforce audio-only stream extraction (if supported
+# by the service), bypassing DASH video remuxing so streams stay seekable:
+
+# will use operating mode defined by 'mode' setting, audio only
+proxy_url_pattern_audio = /audio/{service}/{video_id}
+
+# will enforce redirect mode, audio only
+proxy_url_pattern_redirect_audio = /redirect-audio/{service}/{video_id}
+
+# will enforce proxy mode, audio only
+proxy_url_pattern_proxy_audio = /proxy-audio/{service}/{video_id}
 
 # the following two routes will skip any yt-dlp CDN URL resolving,
 # and are used for Custom Playlists with known, static target URLs,
@@ -74,13 +86,13 @@ proxy_url_pattern_bounce = /bounce/{video_id}
 # source URL directly (without any CDN resolving)
 proxy_url_pattern_reflect = /reflect/{video_id}
 
-# enable on-the-fly remultiplexing via ffmpeg if quality of available progressive MP4
+# enable on-the-fly remultiplexing via FFmpeg if quality of available progressive MP4
 # is below remux_threshold; otherwise, the selected mode above is used (note that on services
 # where remultiplexing is desired, you need to set appropriate format_dash options)
 enable_remux = yes
 
 # minimum vertical resolution height in pixels (e.g. 720 or 1080) to require for MP4;
-# if progressive MP4 is below this threshold, yt-dlna uses ffmpeg DASH remuxing;
+# if progressive MP4 is below this threshold, yt-dlna uses FFmpeg DASH remuxing;
 # if not set or set to 0, then remuxing is always done, as long as the service has
 # a format_dash selector
 remux_threshold = 720
@@ -89,6 +101,10 @@ remux_threshold = 720
 # or 'mp4' (fragmented MP4 file with multiple 'moof' boxes); change according to
 # what your client supports (MPEG-TS is generally more suitable for TVs)
 remux_target_format = ts
+
+# use internal MPEG-TS muxer instead of FFmpeg for 'ts' target format;
+# allows fast start, seeking and pausing
+remux_use_internal_ts_muxer = yes
 
 # cache resolved CDN URLs to eliminate yt-dlp latency on slow hardware
 enable_cache = yes
@@ -111,8 +127,12 @@ icon = assets/yt-dlna.png
 # Unique Device Name UUID for UPnP/DLNA discovery (auto-generated if empty)
 uuid = 
 
-# Screen ID for DIAL / Cast pairing (auto-generated if empty)
-dial_screen_id =
+# UUID for DIAL/Cast pairing (auto-generated if empty)
+dial_uuid = 
+
+# Screen ID and secret for DIAL/Cast pairing (auto-generated via YouTube if empty)
+dial_screen_id = 
+dial_screen_id_secret = 
 
 # leave blank to auto-detect this host's primary IP and the proxy parameters above
 stream_url_base = 
@@ -124,6 +144,10 @@ enable_renderer_discovery = yes
 # enable announcing this server as a DIAL (YouTube Cast) receiver
 enable_dial_server = yes
 dial_friendly_name = yt-dlna Cast/UPnP Bridge
+
+# proxy mode to use when playing a video through the DIAL server to UPnP;
+# leave blank or set to 'default' to use the default proxy mode
+dial_mode = 
 
 # UDN UUID or name of the preferred default renderer (empty = last used/first found)
 default_renderer = 
@@ -164,7 +188,7 @@ executable_path = /usr/local/bin/yt-dlp
 
 
 # -----------------------------------------------------------------------------
-# --- [ffmpeg] where to find ffmpeg (for remuxing only) ---
+# --- [ffmpeg] where to find FFmpeg (for remuxing only) ---
 # -----------------------------------------------------------------------------
 
 [ffmpeg]
@@ -197,6 +221,9 @@ format = b[ext=mp4][protocol^=http]/b/best/18
 # remuxing for all services!
 format_dash = 
 
+# default yt-dlp format selector for audio-only streams (used by 'audio' proxy modes)
+format_audio = ba[ext=m4a]/ba[acodec^=mp4a]/ba[ext=mp3]/ba
+
 # default title template for DLNA video items
 # available placeholders: {index}, {channel}, {title}, {duration}
 # where {channel} is the channel or video author, depending on the service
@@ -219,6 +246,7 @@ title_format = {index}. {channel}: {title} ({duration})
 #   format_dash                yt-dlp format selector for DASH streams, only used
 #                              if enable_remux is set and video height is below
 #                              remux_threshold, both in the [proxy] section
+#   format_audio               yt-dlp format selector for audio-only streams
 #   enable_cache               yes/no; cache resolved CDN URLs to eliminate yt-dlp latency
 #   cache_ttl                  cache lifetime in seconds (0 = never expire); if not set,
 #                              default_cache_ttl from the [proxy] section is used
@@ -260,7 +288,7 @@ title_format = {title}
 default_service = auto
 
 # maximum number of items to sync per playlist; no limit if not set or set to 0
-limit_items = 25
+limit_items = 30
 
 # default sorting order: 'none' (default), 'reverse', 'date' (newest first),
 # 'date_asc' (oldest first), 'title', 'duration'; note that enabling sorting
@@ -282,6 +310,9 @@ sort_by = none
 #   service           service profile to use from above; if not set, use the
 #                     default_service from the [playlists] section
 #   url               playlist ID (only for YouTube, e.g. WL) or full URL
+#   mode              override proxy mode for this specific playlist (all 
+#                     modes are accepted, but only 'default' and 'audio' do
+#                     actually make sense for online playlists)
 #   limit_items       override maximum items limit for this specific playlist;
 #                     unlimited if set to 0 (note: 'YouTube Liked Videos' etc.
 #                     can get very large, so remember to set limit_items!)

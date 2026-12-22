@@ -10,14 +10,20 @@
 import os
 import socket
 import urllib.parse
+import shutil
 import subprocess
 import threading
 import time
+import re
 import requests
+from requests.adapters import HTTPAdapter
+from collections import OrderedDict
 from flask import Flask, redirect, request, Response, stream_with_context
 import flask.cli
+import http.cookiejar
 import logging
 import utils
+import ts_muxer
 
 _LOG_SRC = __name__
 
@@ -38,8 +44,24 @@ app.url_map.merge_slashes = False
 _hit_cache = {}
 _hit_lock = threading.Lock()
 
+# debounce duplicate 'Cache HIT' console lines when players send seek requests
+_hit_log_cache = {}
+_hit_log_lock = threading.Lock()
+
+# pooled, stateless HTTP session for 'proxy' mode tunneling
+_proxy_session = requests.Session()
+_proxy_session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+_proxy_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+_proxy_session.mount('http://', _proxy_adapter)
+_proxy_session.mount('https://', _proxy_adapter)
+
+# LRU cache for virtual MPEG-TS muxers (reused across HTTP Range seeks/pauses)
+_ts_muxer_cache = OrderedDict()
+_ts_muxer_lock = threading.Lock()
+_MAX_TS_MUXERS = 4
+
 def log_ffmpeg_stderr(proc):
-    """Background helper to log ffmpeg error output and close pipe safely."""
+    """Background helper to log FFmpeg error output and close pipe safely."""
     try:
         while True:
             line = proc.stderr.readline()
@@ -64,14 +86,14 @@ def _normalize_video_url(video_id, extractor=None):
         return f"https://www.youtube.com/watch?v={video_id}"
     return video_id
 
-def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_dash=False, force_no_dash=False):
-    """Helper to fetch URL or DASH formats from cache or extract fresh via yt-dlp."""
+def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_dash=False, force_no_dash=False, force_audio=False, quiet_hit=False):
+    """Helper to fetch URL, DASH formats, or audio-only stream from cache or extract fresh via yt-dlp."""
     video_id = urllib.parse.unquote(video_id)
     config = utils.load_config()
     srv_cfg = utils.get_service_config(service_name)
 
     # overrides for /remux/ or /*no-remux/ routes
-    if force_no_dash:
+    if force_no_dash or force_audio:
         enable_remux = False
     elif force_dash:
         enable_remux = True
@@ -82,10 +104,33 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
 
     cached_entry = utils.get_cached_url(video_id, service_name=service_name, min_remaining_ttl=min_remaining_ttl)
     if cached_entry:
-        # if forced DASH but cached is single URL, OR if forced no-remux but cached is DASH, re-resolve
-        cache_invalid = (force_dash and not cached_entry.get('is_dash')) or (force_no_dash and cached_entry.get('is_dash'))
+        # validate cached entry against the requested mode (audio vs DASH vs single progressive MP4)
+        if 'duration' not in cached_entry:
+            cache_invalid = True
+        elif force_audio:
+            cache_invalid = not cached_entry.get('audio_url')
+        elif force_dash:
+            cache_invalid = not (cached_entry.get('is_dash') and cached_entry.get('video_url') and cached_entry.get('audio_url'))
+        elif force_no_dash:
+            cache_invalid = not cached_entry.get('url')
+        else:
+            has_dash = cached_entry.get('is_dash') and cached_entry.get('video_url') and cached_entry.get('audio_url')
+            has_single = bool(cached_entry.get('url'))
+            cache_invalid = not (has_dash or has_single)
         if not cache_invalid:
-            utils.log(_LOG_SRC, f"Cache HIT for {service_name}:{utils.short(video_id)}", level=-3, type='S')
+            if not quiet_hit:
+                now = time.time()
+                log_key = utils.normalize_cache_key(video_id)
+                should_log = False
+                with _hit_log_lock:
+                    expired = [k for k, ts in _hit_log_cache.items() if now - ts > 60]
+                    for k in expired:
+                        del _hit_log_cache[k]
+                    if now - _hit_log_cache.get(log_key, 0) > 10:
+                        _hit_log_cache[log_key] = now
+                        should_log = True
+                if should_log:
+                    utils.log(_LOG_SRC, f"Cache HIT for {service_name}:{utils.short(video_id)}", level=-3, type='S')
             utils.log(_LOG_SRC, f"Cache HIT for {service_name}:{video_id}", level=4, type='S')
             return cached_entry, True
 
@@ -96,8 +141,12 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
 
     format_single = srv_cfg['format'].replace(' ', '')
     format_dash = srv_cfg.get('format_dash', '').strip().replace(' ', '')
+    format_audio = srv_cfg.get('format_audio', '').strip().replace(' ', '')
 
-    if enable_remux and format_dash:
+    if force_audio:
+        include_dash = False
+        effective_format = format_audio
+    elif enable_remux and format_dash:
         include_dash = True
         if remux_threshold <= 0:
             effective_format = f"{format_dash}/{format_single}"
@@ -133,6 +182,19 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
         cookie_path=srv_cfg['cookie_path']
     )
 
+    if force_audio:
+        audio_url = info.get('url')
+        if not audio_url and info.get('requested_formats'):
+            for fmt in info['requested_formats']:
+                if fmt.get('acodec') != 'none':
+                    audio_url = fmt.get('url')
+                    break
+        if not audio_url:
+            raise Exception("No direct audio-only stream available for this source.")
+        entry = {'audio_url': audio_url, 'title': info.get('title'), 'duration': info.get('duration'), 'is_dash': False}
+        utils.set_cached_url(video_id, entry, service_name=service_name)
+        return entry, False
+
     req_formats = info.get('requested_formats')
     if req_formats and len(req_formats) >= 2:
         v_url, a_url = None, None
@@ -147,24 +209,26 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
                 'is_dash': True,
                 'video_url': v_url,
                 'audio_url': a_url,
-                'title': info.get('title')
+                'title': info.get('title'),
+                'duration': info.get('duration')
             }
             utils.set_cached_url(video_id, entry, service_name=service_name)
             return entry, False
 
     # fallback: single-file progressive MP4
     cdn_url = info.get('url')
-    entry = {'url': cdn_url, 'title': info.get('title'), 'is_dash': False}
+    entry = {'url': cdn_url, 'title': info.get('title'), 'duration': info.get('duration'), 'is_dash': False}
     utils.set_cached_url(video_id, entry, service_name=service_name)
     return entry, False
 
-def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0):
+def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0, force_audio=False):
     """Batch resolves missing or expired CDN URLs for a list of video IDs in a single pass."""
     if not video_ids:
         return {}
 
+    config = utils.load_config()
     srv_cfg = utils.get_service_config(service_name)
-    enable_remux = config.getboolean('proxy', 'enable_remux', fallback=False)
+    enable_remux = False if force_audio else config.getboolean('proxy', 'enable_remux', fallback=False)
     remux_threshold = config.getint('proxy', 'remux_threshold', fallback=0)
 
     missing_ids = []
@@ -176,6 +240,16 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0):
         v_id = urllib.parse.unquote(raw_id)
         cached = utils.get_cached_url(v_id, service_name=service_name, min_remaining_ttl=min_remaining_ttl)
         if cached:
+            if 'duration' not in cached:
+                cache_ok = False
+            elif force_audio:
+                cache_ok = bool(cached.get('audio_url'))
+            else:
+                cache_ok = bool(cached.get('url') or (cached.get('is_dash') and cached.get('video_url')))
+        else:
+            cache_ok = False
+
+        if cache_ok:
             results[v_id] = cached
         else:
             missing_ids.append(v_id)
@@ -189,8 +263,12 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0):
 
     format_single = srv_cfg['format'].replace(' ', '')
     format_dash = srv_cfg.get('format_dash', '').strip().replace(' ', '')
+    format_audio = srv_cfg.get('format_audio', '').strip().replace(' ', '')
 
-    if enable_remux and format_dash:
+    if force_audio:
+        include_dash = False
+        effective_format = format_audio
+    elif enable_remux and format_dash:
         include_dash = True
         if remux_threshold <= 0:
             effective_format = f"{format_dash}/{format_single}"
@@ -254,6 +332,19 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0):
             if not target_id:
                 continue
 
+            if force_audio:
+                audio_url = info.get('url')
+                if not audio_url and info.get('requested_formats'):
+                    for fmt in info['requested_formats']:
+                        if fmt.get('acodec') != 'none':
+                            audio_url = fmt.get('url')
+                            break
+                if audio_url:
+                    entry = {'audio_url': audio_url, 'title': info.get('title'), 'duration': info.get('duration'), 'is_dash': False}
+                    results[target_id] = entry
+                    utils.set_cached_url(target_id, entry, service_name=service_name)
+                continue
+
             req_formats = info.get('requested_formats')
             if req_formats and len(req_formats) >= 2:
                 v_url, a_url = None, None
@@ -268,7 +359,8 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0):
                         'is_dash': True,
                         'video_url': v_url,
                         'audio_url': a_url,
-                        'title': info.get('title')
+                        'title': info.get('title'),
+                        'duration': info.get('duration')
                     }
                     results[target_id] = entry
                     utils.set_cached_url(target_id, entry, service_name=service_name)
@@ -277,7 +369,7 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0):
             # single-file fallback
             cdn_url = info.get('url')
             if cdn_url:
-                entry = {'url': cdn_url, 'title': info.get('title'), 'is_dash': False}
+                entry = {'url': cdn_url, 'title': info.get('title'), 'duration': info.get('duration'), 'is_dash': False}
                 results[target_id] = entry
                 utils.set_cached_url(target_id, entry, service_name=service_name)
 
@@ -311,6 +403,15 @@ def route_redirect_no_remux(video_id, service='auto'):
 
 def route_proxy_no_remux(video_id, service='auto'):
     return _stream_internal(service, video_id, mode_override='proxy-no-remux')
+
+def route_play_audio(video_id, service='auto'):
+    return _stream_internal(service, video_id, mode_override='audio')
+
+def route_redirect_audio(video_id, service='auto'):
+    return _stream_internal(service, video_id, mode_override='redirect-audio')
+
+def route_proxy_audio(video_id, service='auto'):
+    return _stream_internal(service, video_id, mode_override='proxy-audio')
 
 def route_bounce(target_url):
     return _static_internal(target_url, 'bounce')
@@ -351,9 +452,14 @@ add_resolving_route('proxy_url_pattern_remux_mp4', '/remux/mp4/{service}/{video_
 add_resolving_route('proxy_url_pattern_remux_ts', '/remux/ts/{service}/{video_id}', route_remux_ts)
 
 # bind dynamic resolving routes (force no-remux)
-add_resolving_route('proxy_url_pattern_no_remux', '/play-no-remux/{service}/{video_id}', route_play_no_remux)
+add_resolving_route('proxy_url_pattern_no_remux', '/no-remux/{service}/{video_id}', route_play_no_remux)
 add_resolving_route('proxy_url_pattern_redirect_no_remux', '/redirect-no-remux/{service}/{video_id}', route_redirect_no_remux)
 add_resolving_route('proxy_url_pattern_proxy_no_remux', '/proxy-no-remux/{service}/{video_id}', route_proxy_no_remux)
+
+# bind dynamic resolving routes (force audio-only)
+add_resolving_route('proxy_url_pattern_audio', '/audio/{service}/{video_id}', route_play_audio)
+add_resolving_route('proxy_url_pattern_redirect_audio', '/redirect-audio/{service}/{video_id}', route_redirect_audio)
+add_resolving_route('proxy_url_pattern_proxy_audio', '/proxy-audio/{service}/{video_id}', route_proxy_audio)
 
 # bind static custom playlist routes
 add_static_route('proxy_url_pattern_bounce', '/bounce/{video_id}', route_bounce)
@@ -367,27 +473,35 @@ def _stream_internal(service, video_id, mode_override=None, target_format_overri
     config = utils.load_config()
     global_mode = config.get('proxy', 'mode', fallback='redirect').strip().lower()
     
-    # evaluate explicit remux / no-remux flags
+    # evaluate explicit remux / no-remux / audio-only flags
     force_remux = (mode_override == 'remux')
     force_no_remux = mode_override in ('no-remux', 'redirect-no-remux', 'proxy-no-remux')
+    force_audio = mode_override in ('audio', 'redirect-audio', 'proxy-audio')
 
     # determine the effective operating mode (redirect or proxy)
-    if mode_override in ('redirect', 'redirect-no-remux'):
+    if mode_override in ('redirect', 'redirect-no-remux', 'redirect-audio'):
         mode = 'redirect'
-    elif mode_override in ('proxy', 'proxy-no-remux'):
+    elif mode_override in ('proxy', 'proxy-no-remux', 'proxy-audio'):
         mode = 'proxy'
     else:
         mode = global_mode
 
     try:
-        cached_entry, is_cached = resolve_cdn_url(video_id, service_name=service, force_dash=force_remux, force_no_dash=force_no_remux)
+        range_hdr = request.headers.get('Range', '').strip()
+        is_seek_req = (request.method == 'HEAD') or bool(request.headers.get('TimeSeekRange.dlna.org')) or (
+            bool(range_hdr) and not range_hdr.lower().startswith('bytes=0-')
+        )
+        cached_entry, is_cached = resolve_cdn_url(video_id, service_name=service, force_dash=force_remux, force_no_dash=force_no_remux, force_audio=force_audio, quiet_hit=is_seek_req)
 
-        # --- REMUX: if entry is DASH, stream via ffmpeg in-memory ---
-        if not force_no_remux and isinstance(cached_entry, dict) and cached_entry.get('is_dash'):
-            return _serve_remux_implementation(cached_entry, f"{service}:{video_id}", target_format_override=target_format_override)
+        # --- REMUX: if entry is DASH, stream via internal TS muxer or FFmpeg ---
+        if not force_no_remux and not force_audio and isinstance(cached_entry, dict) and cached_entry.get('is_dash'):
+            return _serve_remux_implementation(cached_entry, f"{service}:{video_id}", target_format_override=target_format_override, service=service, video_id=video_id)
 
         # extract direct CDN URL
-        cdn_url = cached_entry.get('url') if isinstance(cached_entry, dict) else cached_entry
+        if force_audio and isinstance(cached_entry, dict):
+            cdn_url = cached_entry.get('audio_url')
+        else:
+            cdn_url = cached_entry.get('url') if isinstance(cached_entry, dict) else cached_entry
 
         # --- REDIRECT MODE: 302 Redirect (ultra lightweight for old hardware) ---
         if mode == 'redirect':
@@ -397,7 +511,7 @@ def _stream_internal(service, video_id, mode_override=None, target_format_overri
             return redirect(cdn_url, code=302)
 
         # --- PROXY MODE: active proxying of bytes (fallback for TVs that don't follow 302) ---
-        return _serve_proxy_implementation(cdn_url, f"{service}:{video_id}", is_cached, service)
+        return _serve_proxy_implementation(cdn_url, f"{service}:{video_id}", is_cached, service, force_audio=force_audio)
 
     except Exception as e:
         utils.log(_LOG_SRC, f"{e} (mode: {mode})", level=1, type='E')
@@ -446,26 +560,42 @@ def _static_internal(target_url, mode):
 
 # --- Implementation of proxy modes ---
 
-def _serve_proxy_implementation(cdn_url, identifier, is_cached=False, service=None):
-    utils.log(_LOG_SRC, f"Tunneling stream bytes for {utils.short(identifier)}...", level=-3)
-    utils.log(_LOG_SRC, f"Tunneling stream bytes for {identifier}...", level=4)
-    utils.record_stream_event('proxied')
+def _serve_proxy_implementation(cdn_url, identifier, is_cached=False, service=None, force_audio=False):
+    range_hdr = request.headers.get('Range', '').strip()
+    is_probe = (request.method == 'HEAD') or (bool(range_hdr) and not range_hdr.lower().startswith('bytes=0-'))
+    if not is_probe:
+        now = time.time()
+        should_log = False
+        with _hit_log_lock:
+            log_key = f"proxy:{identifier}"
+            if now - _hit_log_cache.get(log_key, 0) > 10:
+                _hit_log_cache[log_key] = now
+                should_log = True
+        if should_log:
+            utils.log(_LOG_SRC, f"Tunneling stream bytes for {utils.short(identifier)}...", level=-3)
+            utils.record_stream_event('proxied')
+    utils.log(_LOG_SRC, f"Tunneling stream bytes for {identifier} (Range={range_hdr or 'none'})...", level=4)
     
     req_headers = {}
     if 'Range' in request.headers:
         req_headers['Range'] = request.headers['Range']
 
-    upstream_res = requests.get(cdn_url, headers=req_headers, stream=True)
-    final_mime = upstream_res.headers.get('Content-Type', 'video/mp4')
+    upstream_res = _proxy_session.get(cdn_url, headers=req_headers, stream=True, timeout=(5, 30))
 
     if is_cached and upstream_res.status_code in (403, 404, 410) and service:
+        upstream_res.close()
         utils.log(_LOG_SRC, f"Cached URL expired for {utils.short(identifier)} ({upstream_res.status_code}). Refreshing...", level=-3)
         utils.log(_LOG_SRC, f"Cached URL expired for {identifier} ({upstream_res.status_code}). Refreshing...", level=4)
-        utils.invalidate_cached_url(identifier.split(':')[-1])
-        cached_entry, _ = resolve_cdn_url(identifier.split(':')[-1], service_name=service)
-        cdn_url = cached_entry.get('url') if isinstance(cached_entry, dict) else cached_entry
-        upstream_res = requests.get(cdn_url, headers=req_headers, stream=True)
+        raw_vid = identifier.split(':', 1)[-1]
+        utils.invalidate_cached_url(raw_vid)
+        cached_entry, _ = resolve_cdn_url(raw_vid, service_name=service, force_audio=force_audio)
+        if force_audio and isinstance(cached_entry, dict):
+            cdn_url = cached_entry.get('audio_url')
+        else:
+            cdn_url = cached_entry.get('url') if isinstance(cached_entry, dict) else cached_entry
+        upstream_res = _proxy_session.get(cdn_url, headers=req_headers, stream=True, timeout=(5, 30))
 
+    final_mime = upstream_res.headers.get('Content-Type', 'audio/mp4' if force_audio else 'video/mp4')
     response_headers = {
         'Content-Type': final_mime,
         'Accept-Ranges': 'bytes',
@@ -478,23 +608,232 @@ def _serve_proxy_implementation(cdn_url, identifier, is_cached=False, service=No
     if 'Content-Length' in upstream_res.headers:
         response_headers['Content-Length'] = upstream_res.headers['Content-Length']
 
-    return Response(
-        stream_with_context(upstream_res.iter_content(chunk_size=64 * 1024)),
+    def generate_proxy():
+        try:
+            for chunk in upstream_res.iter_content(chunk_size=16 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream_res.close()
+
+    resp = Response(
+        stream_with_context(generate_proxy()),
         status=upstream_res.status_code,
         headers=response_headers
     )
+    resp.call_on_close(upstream_res.close)
+    return resp
 
-def _serve_remux_implementation(cached_entry, identifier, target_format_override=None):
+def _parse_npt_time(val):
+    """Parses an NPT timestamp string ('01:23:45.678', '23:45', or '123.45') to seconds."""
+    val = val.strip()
+    if not val:
+        return 0.0
+    parts = val.split(':')
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        elif len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        return float(val)
+    except ValueError:
+        return 0.0
+
+def _format_npt(sec):
+    """Formats seconds into NPT timestamp string (HH:MM:SS.mmm)."""
+    m, s = divmod(max(0.0, float(sec)), 60)
+    h, m = divmod(int(m), 60)
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+def _parse_byte_range(range_header, total_size):
+    """Parses an HTTP Range header against total_size. Returns (start, end, is_partial) or (None, None, False) if unsatisfiable."""
+    if not range_header or not range_header.strip().lower().startswith('bytes='):
+        return 0, total_size - 1, False
+    m = re.match(r'^\s*bytes=(\d*)-(\d*)\s*$', range_header, re.IGNORECASE)
+    if not m:
+        return 0, total_size - 1, False
+    start_s, end_s = m.group(1), m.group(2)
+    if start_s == '' and end_s == '':
+        return 0, total_size - 1, False
+    if start_s == '':
+        suffix_len = int(end_s)
+        if suffix_len <= 0:
+            return None, None, False
+        start = max(0, total_size - suffix_len)
+        end = total_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s != '' else total_size - 1
+        if end >= total_size:
+            end = total_size - 1
+    if start >= total_size or start > end:
+        return None, None, False
+    return start, end, True
+
+def _evict_and_invalidate_dash(cache_key, video_id):
+    """Removes a stale muxer session and invalidates its cached URL pair."""
+    with _ts_muxer_lock:
+        _ts_muxer_cache.pop(cache_key, None)
+    if video_id:
+        utils.invalidate_cached_url(urllib.parse.unquote(video_id))
+
+def _serve_internal_ts_implementation(cached_entry, identifier, service=None, video_id=None, _retried=False):
+    """Serves a seekable, pausable virtual MPEG-TS stream using ts_muxer.py."""
+    v_url = cached_entry.get('video_url')
+    a_url = cached_entry.get('audio_url')
+    cache_key = (v_url, a_url)
+    if video_id is None and ':' in identifier:
+        service, video_id = identifier.split(':', 1)
+
+    with _ts_muxer_lock:
+        mux = _ts_muxer_cache.get(cache_key)
+        if mux is not None:
+            _ts_muxer_cache.move_to_end(cache_key)
+
+    try:
+        if mux is None:
+            mux = ts_muxer.VirtualTSMuxer(v_url, a_url)
+            with _ts_muxer_lock:
+                _ts_muxer_cache[cache_key] = mux
+                _ts_muxer_cache.move_to_end(cache_key)
+                while len(_ts_muxer_cache) > _MAX_TS_MUXERS:
+                    _ts_muxer_cache.popitem(last=False)
+            utils.log(_LOG_SRC, f"Remuxing DASH to TS for {utils.short(identifier)} on the fly via ts_muxer ({len(mux.slots)} segs, {mux.total_size:,} bytes)...", level=-3)
+            utils.log(_LOG_SRC, f"Remuxing DASH to TS for {identifier} on the fly via ts_muxer ({len(mux.slots)} segs, {mux.total_size:,} bytes)...", level=4)
+            utils.record_stream_event('remuxed')
+
+        time_seek_hdr = request.headers.get('TimeSeekRange.dlna.org')
+        is_time_seek = False
+        time_start_s = 0.0
+        total_dur_s = mux.duration_s
+
+        if time_seek_hdr and time_seek_hdr.strip().lower().startswith('npt='):
+            utils.log(_LOG_SRC, f"TS request {request.method} {identifier} TimeSeekRange={time_seek_hdr}", level=4)
+            raw_npt = time_seek_hdr.strip()[4:]
+            npt_parts = raw_npt.split('-')
+            time_start_s = _parse_npt_time(npt_parts[0])
+            slot_idx = mux.find_slot_by_time(time_start_s)
+            start = mux.slots[slot_idx]['v_start']
+            end = mux.total_size - 1
+            is_partial = True
+            is_time_seek = True
+        else:
+            range_hdr = request.headers.get('Range')
+            if range_hdr or request.method == 'HEAD':
+                utils.log(_LOG_SRC, f"TS request {request.method} {identifier} Range={range_hdr or 'none'}", level=4)
+            start, end, is_partial = _parse_byte_range(range_hdr, mux.total_size)
+            if start is None:
+                return Response(status=416, headers={'Content-Range': f'bytes */{mux.total_size}'})
+
+        # probe/prepare the target segment before committing HTTP headers so 403s refresh cleanly
+        if request.method != 'HEAD':
+            mux.prepare_for_byte(start)
+
+    except ts_muxer.TSUpstreamAuthError as e:
+        _evict_and_invalidate_dash(cache_key, video_id)
+        if not _retried and service and video_id:
+            utils.log(_LOG_SRC, f"DASH URL expired/rejected for {utils.short(identifier)} ({e}). Re-resolving both streams...", level=2, type='W')
+            new_entry, _ = resolve_cdn_url(video_id, service_name=service, force_dash=True)
+            if isinstance(new_entry, dict) and new_entry.get('is_dash'):
+                return _serve_internal_ts_implementation(new_entry, identifier, service=service, video_id=video_id, _retried=True)
+            return Response(f"Proxy Error (remux mode, ts_muxer): Failed to re-resolve DASH streams", status=502)
+        utils.log(_LOG_SRC, f"DASH URL still rejected after refresh for {identifier}: {e}", level=1, type='E')
+        return Response(f"Proxy Error (remux mode, ts_muxer): {e}", status=502)
+
+    status = 206 if is_partial else 200
+    response_headers = {
+        'Content-Type': 'video/mpeg',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': str(end - start + 1),
+        'transferMode.dlna.org': 'Streaming',
+        'contentFeatures.dlna.org': 'DLNA.ORG_PN=AVC_TS_HD_EU;DLNA.ORG_OP=11;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+    }
+    if is_time_seek:
+        response_headers['TimeSeekRange.dlna.org'] = f'npt={_format_npt(time_start_s)}-{_format_npt(total_dur_s)}/{_format_npt(total_dur_s)}'
+    if is_partial:
+        response_headers['Content-Range'] = f'bytes {start}-{end}/{mux.total_size}'
+
+    if request.method == 'HEAD':
+        return Response(b'', status=status, headers=response_headers)
+
+    replaced_by_new_mux = False
+
+    def refresh_midstream(failed_v_url, failed_a_url):
+        nonlocal replaced_by_new_mux
+        if not (service and video_id):
+            return False
+        with mux._refresh_lock:
+            # check if a concurrent request already refreshed this muxer
+            if mux.v_url != failed_v_url or mux.a_url != failed_a_url:
+                return True
+            utils.log(_LOG_SRC, f"DASH URL expired mid-stream for {utils.short(identifier)}. Re-resolving both streams...", level=2, type='W')
+            _evict_and_invalidate_dash((failed_v_url, failed_a_url), video_id)
+            try:
+                new_entry, _ = resolve_cdn_url(video_id, service_name=service, force_dash=True)
+                if not (isinstance(new_entry, dict) and new_entry.get('is_dash')):
+                    return False
+                new_v, new_a = new_entry.get('video_url'), new_entry.get('audio_url')
+                new_mux = ts_muxer.VirtualTSMuxer(new_v, new_a)
+                new_key = (new_v, new_a)
+                if mux.try_update_streams(new_mux):
+                    with _ts_muxer_lock:
+                        _ts_muxer_cache[new_key] = mux
+                        _ts_muxer_cache.move_to_end(new_key)
+                        while len(_ts_muxer_cache) > _MAX_TS_MUXERS:
+                            _ts_muxer_cache.popitem(last=False)
+                    utils.log(_LOG_SRC, f"Swapped refreshed DASH URLs seamlessly mid-stream for {utils.short(identifier)}.", type='S')
+                    return True
+                # rare layout change: keep the fresh muxer & urlcache entry for reconnect
+                with _ts_muxer_lock:
+                    _ts_muxer_cache[new_key] = new_mux
+                    _ts_muxer_cache.move_to_end(new_key)
+                    while len(_ts_muxer_cache) > _MAX_TS_MUXERS:
+                        _ts_muxer_cache.popitem(last=False)
+                replaced_by_new_mux = True
+                utils.log(_LOG_SRC, f"Re-resolved DASH stream layout changed mid-stream for {utils.short(identifier)}; closing stream for reconnect.", level=2, type='W')
+                return False
+            except Exception as ex:
+                utils.log(_LOG_SRC, f"Mid-stream DASH re-resolve failed for {identifier}: {ex}", level=1, type='E')
+                return False
+
+    def generate_internal_ts():
+        try:
+            for chunk in mux.iter_range(start, end, on_auth_refresh=refresh_midstream):
+                yield chunk
+        except (ConnectionResetError, BrokenPipeError):
+            utils.log(_LOG_SRC, f"Client disconnected for {identifier}", level=4)
+        except ts_muxer.TSUpstreamAuthError as e:
+            if not replaced_by_new_mux:
+                _evict_and_invalidate_dash((mux.v_url, mux.a_url), video_id)
+                utils.log(_LOG_SRC, f"Upstream rejected segment mid-stream for {identifier} ({e}). Invalidated cached DASH URLs.", "ts_muxer", level=2, type='W')
+        except ts_muxer.TSMuxError as e:
+            utils.log(_LOG_SRC, f"Internal TS muxer error for {identifier}: {e}", "ts_muxer", level=1, type='E')
+        except Exception as e:
+            utils.log(_LOG_SRC, f"Internal TS stream error for {identifier}: {e}", "ts_muxer", level=1, type='E')
+
+    return Response(stream_with_context(generate_internal_ts()), status=status, headers=response_headers)
+
+def _serve_remux_implementation(cached_entry, identifier, target_format_override=None, service=None, video_id=None):
     config = utils.load_config()
     v_url = cached_entry.get('video_url')
     a_url = cached_entry.get('audio_url')
 
     target_fmt = (target_format_override or config.get('proxy', 'remux_target_format', fallback='ts')).strip().lower()
-    utils.log(_LOG_SRC, f"Remuxing DASH to {target_fmt.upper()} for {utils.short(identifier)} on the fly via ffmpeg...", level=-3)
-    utils.log(_LOG_SRC, f"Remuxing DASH to {target_fmt.upper()} for {identifier} on the fly via ffmpeg...", level=4)
-    utils.record_stream_event('remuxed')
+    if target_fmt == 'ts' and config.getboolean('proxy', 'remux_use_internal_ts_muxer', fallback=True):
+        try:
+            return _serve_internal_ts_implementation(cached_entry, identifier, service=service, video_id=video_id)
+        except ts_muxer.TSMuxError as e:
+            utils.log(_LOG_SRC, f"Internal TS muxer unavailable for {utils.short(identifier)} ({e}); falling back to FFmpeg...", "ts_muxer", level=2, type='W')
 
     ffmpeg_path = config.get('ffmpeg', 'executable_path', fallback='/usr/bin/ffmpeg').strip()
+    if not shutil.which(ffmpeg_path):
+        utils.log(_LOG_SRC, f"FFmpeg executable not found at '{ffmpeg_path}'. Cannot remux {identifier}.", "ffmpeg", level=1, type='E')
+        return f"Proxy Error (remux mode): FFmpeg executable not found at '{ffmpeg_path}'", 500
+
+    utils.log(_LOG_SRC, f"Remuxing DASH to {target_fmt.upper()} for {utils.short(identifier)} on the fly via FFmpeg...", level=-3)
+    utils.log(_LOG_SRC, f"Remuxing DASH to {target_fmt.upper()} for {identifier} on the fly via FFmpeg...", level=4)
+    utils.record_stream_event('remuxed')
+
     add_opts_str = config.get('ffmpeg', 'add_opts', fallback='').strip()
     ffmpeg_loglevel = 'debug' if utils.get_verbosity() >= 5 else 'warning'
 
@@ -608,7 +947,7 @@ def _serve_remux_implementation(cached_entry, identifier, target_format_override
 
 def _serve_dummy_file():
     """Helper to serve the dummy silence file for 'hit' triggers."""
-    dummy_path = os.path.join(utils.CONFIG_DIR, "assets", "dummy.mp3")
+    dummy_path = os.path.join(utils.SCRIPT_DIR, "assets", "dummy.mp3")
     if os.path.exists(dummy_path):
         with open(dummy_path, 'rb') as f:
             data = f.read()

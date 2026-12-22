@@ -37,7 +37,7 @@ app = Flask(__name__)
 app.json.sort_keys = False 
 
 # directory for web UI static dashboard assets
-HTML_DIR = os.path.join(utils.CONFIG_DIR, 'assets', 'html')
+HTML_DIR = os.path.join(utils.SCRIPT_DIR, 'assets', 'html')
 
 @app.route('/', strict_slashes=False)
 @app.route('/overview', strict_slashes=False)
@@ -164,6 +164,7 @@ def trigger_api_sync():
 def reload_configuration():
     """Forces an in-process reload of yt-dlna.conf configuration."""
     utils.load_config(force_reload=True)
+    utils.refresh_library_proxy_urls()
     utils.log(_LOG_SRC, "In-process configuration reload triggered.")
     return jsonify({'status': 'success', 'message': 'Configuration reloaded successfully'})
 
@@ -216,6 +217,7 @@ def handle_parsed_config():
             parsed_data.pop('resolved_services', None)
 
             utils.update_config_from_dict(parsed_data)
+            utils.refresh_library_proxy_urls()
             utils.log(_LOG_SRC, "yt-dlna.conf updated via web UI.", level=4)
             return jsonify({'status': 'success', 'message': 'Configuration updated successfully'})
         except Exception as e:
@@ -258,6 +260,7 @@ def handle_single_config_key():
 
         try:
             utils.update_config_single_key(section, key, str(value))
+            utils.refresh_library_proxy_urls()
             utils.log(_LOG_SRC, f"Config update: [{section}] {key} = {value}", level=4)
             return jsonify({'status': 'success', 'message': 'Configuration updated'})
         except Exception as e:
@@ -286,9 +289,10 @@ def handle_config():
         try:
             with open(utils.CONFIG_FILE, 'w', encoding='utf-8') as f:
                 f.write(new_config_text)
+            utils.load_config(force_reload=True)
+            utils.refresh_library_proxy_urls()
             utils.log(_LOG_SRC, "yt-dlna.conf updated via web UI (raw editor).", level=4)
             return jsonify({'status': 'success', 'message': 'Configuration saved successfully'})
-            utils.load_config(force_reload=True)
         except Exception as e:
             return jsonify({'status': 'error', 'message': str(e)}), 500
 
@@ -429,6 +433,9 @@ def get_playlist_view_data():
             raw_items = raw_data if isinstance(raw_data, list) else []
             pl_service = 'auto'
 
+        pl_cfg = next((p for p in utils.get_playlists_config() if p['title'] == name), None)
+        pl_mode = pl_cfg.get('mode', 'default') if pl_cfg else 'default'
+
         formatted_items = []
         for idx, item in enumerate(raw_items, 1):
             item_id = str(item.get('id', ''))
@@ -457,6 +464,7 @@ def get_playlist_view_data():
             'name': name,
             'type': 'online',
             'service': pl_service,
+            'mode': pl_mode,
             'items': formatted_items,
             'base_url': base_url
         })
@@ -674,6 +682,7 @@ def add_custom_playlist_item():
 
         item_name = name if name else url
         new_item = {
+            'type': 'item',
             'name': item_name,
             'url': url,
             'service': service
@@ -687,13 +696,20 @@ def add_custom_playlist_item():
         utils.log(_LOG_SRC, f"Added item '{item_name}' to Custom Playlist '{playlist_name}'.", level=4)
 
         effective_mode = mode if mode else data.get('mode', 'bounce')
-        resolving_modes = {'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts'}
+        resolving_modes = {
+            'default', 'redirect', 'proxy', 'remux', 'remux_mp4', 'remux_ts',
+            'no-remux', 'redirect-no-remux', 'proxy-no-remux',
+            'audio', 'redirect-audio', 'proxy-audio'
+        }
+        force_dash = effective_mode in ('remux', 'remux_mp4', 'remux_ts')
+        force_no_dash = effective_mode in ('no-remux', 'redirect-no-remux', 'proxy-no-remux')
+        force_audio = effective_mode in ('audio', 'redirect-audio', 'proxy-audio')
 
         if effective_mode in resolving_modes:
             def background_resolve_and_title():
                 try:
                     utils.log(_LOG_SRC, f"Instant background pre-resolve for '{utils.short(url)}'...", "cache")
-                    entry, _ = proxy.resolve_cdn_url(url, service_name=service)
+                    entry, _ = proxy.resolve_cdn_url(url, service_name=service, force_dash=force_dash, force_no_dash=force_no_dash, force_audio=force_audio)
 
                     if not name and entry:
                         srv_cfg = utils.get_service_config(service)

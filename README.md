@@ -14,7 +14,8 @@ To accomplish the "heavy lifting", such as extracting playlists and CDN URLs (an
 - **[Cast-to-UPnP bridge](#about-the-play-to-feature-and-the-cast-to-upnp-bridge):** Shows up as a Cast receiver in the mobile YouTube app. Select **yt-dlna** and the video will instantly play ad-free on your UPnP-compatible TV or media player. No playlist configuration needed at all!
 - **[Play-To](#about-the-play-to-feature-and-the-cast-to-upnp-bridge):** Play any online video instantly on your UPnP compatible TV by pasting its URL into a mobile-friendly "Play To" view (PWA capable) and tapping "Play to Renderer". No playlist configuration needed for this feature as well!
 - **Instant start:** Proactively pre-caches live stream URLs in the background for playlist videos, so video playback starts instantly on your TV.
-- **[On-the-fly remuxing](#about-proxy-modes):** Automatically remultiplexes the best available high-resolution DASH streams (1080p H.264 + AAC) in-memory via `ffmpeg` to a highly TV-compatible single-file MPEG-TS stream or fragmented MP4 stream when progressive MP4s are unavailable or below the configured resolution threshold (`remux_threshold`).
+- **[On-the-fly remuxing](#about-proxy-modes):** Automatically remultiplexes the best available high-resolution DASH streams (H.264 + AAC) in-memory to a TV-compatible, seekable and pausable MPEG-TS stream using a built-in muxer (no FFmpeg required for TS), or to fragmented MP4 via FFmpeg, when progressive MP4s are unavailable or below the configured resolution threshold (`remux_threshold`).
+- **[Audio-only mode](#about-proxy-modes):** Stream just the audio track of a video (e.g. for music or podcasts) directly from the CDN without video overhead, keeping playback pausable and seekable. Usable via dedicated proxy routes, per playlist, via the 'Audio only' link in the playlist viewer, or via `dial_mode = audio` for the Cast-to-UPnP bridge.
 - **Multi-service & multi-account support:** Proxy content from YouTube, ARD Mediathek, and many other platforms (called _services_ in **yt-dlna**), as long as they are supported by `yt-dlp`. Define custom service profiles with different cookie files (e.g. separate YouTube profiles for family members). If no service is specified, it is determined automatically.
 - **Cookie-free public playlists:** Access public or unlisted playlists anonymously without needing cookies.
 - **Cookie-free playback:** As long as the videos themselves are publicly visible, no cookie is needed for playback; however, for private videos, you can optionally choose to use one.
@@ -48,7 +49,7 @@ To accomplish the "heavy lifting", such as extracting playlists and CDN URLs (an
 
 - **OS:** Platform-independent; Linux (Raspberry Pi OS, Debian, Ubuntu, etc.) recommended
 - **Python:** 3.10 or higher
-- **Dependencies:** `yt-dlp`, `flask`, `requests` (optional: `ffmpeg` for on-the-fly remuxing)
+- **Dependencies:** `yt-dlp`, `flask`, `requests` (optional: `ffmpeg` - only needed for remultiplexing to fragmented MP4; for remuxing to TS, a built-in muxer is used by default since 1.4.0, removing the dependency on FFmpeg)
 - **Permissions:** **yt-dlna** needs to create and write to `yt-dlna.conf` in its own script directory, and create a `data/` directory and write to it
 
 ## How it works
@@ -69,7 +70,7 @@ See section [Metadata and content data flow](#metadata-and-content-data-flow) fo
    pip install -r requirements.txt
    ```
 
-   And optionally (if you want to use the remultiplexing mode):
+   And optionally (only needed if you want to remux to fragmented MP4, or you don't want to use the built-in TS muxer):
 
    ```bash
    sudo apt install ffmpeg
@@ -103,7 +104,7 @@ See section [Metadata and content data flow](#metadata-and-content-data-flow) fo
 5. **Add cookies (optional for private playlists):**
    If you want to access private playlists like YouTube's "Watch Later" (`WL`):
    * Export your session cookies in Netscape format using a browser extension (e.g. '*Get cookies.txt LOCALLY*').
-   * Save the file to `data/cookies_yt.txt` (or the path defined in `yt-dlna.conf`).  
+   * Save the file to `data/cookies-yt.txt` (or the path defined in `yt-dlna.conf`).  
    > **Note on YouTube Cookies:**  
    >   
    > YouTube cookies may expire periodically due to Google security policies. As a stable alternative for family sharing, you can create a **Public or Unlisted playlist** on YouTube. Unlisted playlists do not require cookie files and will not expire.
@@ -124,7 +125,7 @@ See section [Metadata and content data flow](#metadata-and-content-data-flow) fo
 
 If your Smart TV refuses to play the videos on your first attempt, fear not, and **first try to change the _Default operating mode_ in the _Proxy settings_ section** on the _Settings_ tab of the Web UI from **_redirect_** to **_proxy_** (or change the `mode` setting in the `[proxy]` section of `yt-dlna.conf` from `redirect` to `proxy`). This will increase CPU and network load on the system **yt-dlna** is running on (as the streams will have to physically go into and out of the system's network interface), but it improves the chance that it will work on your TV. Just try!
 
-**If that doesn't help**, try changing the _Remux target format_ on the _Settings_ tab from **_MPEG-TS_** to **_MP4_**, which works better in some clients (but not at all in most other, which is why **_MPEG-TS_** is the default).
+**If that doesn't help**, try disabling _Use built-in seekable MPEG-TS muxer_ on the _Settings_ tab to fall back to FFmpeg for TS remuxing (requires `ffmpeg` to be installed; pausing and seeking will not work in that mode), or change the _Remux target format_ from **_MPEG-TS_** to **_MP4_**, which works better in some clients (but not at all in most others, which is why **_MPEG-TS_** is the default; this needs `ffmpeg` to be installed as well and also does not allow seeking and pausing).
 
 **If that still doesn't help**, you can **_disable_** the _Enable on-the-fly remuxing with FFmpeg_ option on the _Settings_ tab. Note this will limit quality of YouTube videos to 360p, but should work in most clients as long as YouTube still delivers that format. As a small consolation, it will also decrease CPU and memory load.
 
@@ -140,7 +141,7 @@ If your Smart TV refuses to play the videos on your first attempt, fear not, and
 - **`[dashboard]`**: Configures the Dashboard Web UI.
 - **`[sync]`**: Controls automatic sync intervals and proactive CDN URL pre-caching.
 - **`[yt-dlp]`**: Configures how to load, and where to find, `yt-dlp` (via import, or as an external binary)
-- **`[ffmpeg]`**: Configures and where to find `ffmpeg` (required only for remuxing) and which custom extra options to pass to it
+- **`[ffmpeg]`**: Configures where to find `ffmpeg` (only needed for remuxing to fMP4), and which custom extra options to pass to it
 - **`[services:...]`**: Configures individual streaming extractors, format selectors, title templates, and cookie paths.
 - **`[playlists:...]`**: Defines the source playlists (online playlists) which are then served as virtual DLNA folders to your clients (target URLs, item limits, sort criteria, individual sync intervals etc.).
 - **`[custom_playlists:...]`**: Defines custom, locally-curated, hierarchical playlists (JSON files) that can be edited by you at any time and may be used e.g. as a "bookmarks" folder for your favorite radio streaming URLs (using non-resolving proxy modes) or, as "local/only hybrid" playlists, as "Custom Watch Later" playlists you can quickly add videos to, simply by pasting their video page URLs to the Quick-Add interface (`/add-to`).
@@ -247,38 +248,50 @@ The proxy component is the heart of **yt-dlna**. It resolves video page URLs to 
 
 These are the available **resolving proxy modes**:
 
-- _redirect_ mode will resolve the CDN URL and then issue a 302 redirect directly to the CDN URL - the client will see a proxy URL with a `/redirect/` route (or, if configured as default, just the /play/ route), and will receive a HTTP 302 from there, then follow it, and get the video stream.
+- _redirect_ mode will resolve the CDN URL and then issue a 302 redirect directly to the CDN URL - the client will see a proxy URL with a `/redirect/` route (or, if configured as default, just the `/play/` route), and will receive a HTTP 302 from there, then follow it, and get the video stream.
 - _proxy_ mode will resolve the CDN URL and will tunnel the bytes through the proxy thread - the client will see a proxy URL with a `/proxy/` (or `/play/`) route and will receive the source bytes from there.
 
-Additionally, a third mode of operation is _automatically_ selected (if enabled by (``enable_remux = yes``)) if there is no single, self-contained MP4 video file available on the CDN that meets a certain quality threshold. Particularly, YouTube does not serve any progressive MP4 files better than 360p resolution. In that case, the **remux** (remultiplexing) mode comes into play (see below).
+Additionally, a third mode of operation is _automatically_ selected (if enabled by `enable_remux = yes`) if there is no single, self-contained MP4 video file available on the CDN that meets a certain quality threshold. Particularly, YouTube does not serve any progressive MP4 files better than 360p resolution. In that case, the **remux** (remultiplexing) mode comes into play (see below).
 
-This mode can also be automatically selected by using one of these proxy routes:
+This mode can also be manually selected by using one of these proxy routes:
 
 - _remux_ will force remultiplexing (if DASH source available) to configured target format
 - _remux/ts_ will force remultiplexing (if DASH source available) to MPEG-TS
 - _remux/mp4_ will force remultiplexing (if DASH source available) to fMP4
 
-Finally, to use the _redirect_ or _proxy_ modes with a remux quality threshold configured but temporarily forcing to never use remux, you can use one of these proxy routes:
+To use the _redirect_ or _proxy_ modes with a remux quality threshold configured but temporarily forcing to never use remux, you can use one of these proxy routes:
 
 - _no-remux_ will use the configured default proxy mode, but never remux
 - _redirect-no-remux_ will behave like _redirect_, but never remux
 - _proxy-no-remux_ will behave like _proxy_, but never remux
 
+Finally, to stream only the audio track of a video (if the source exposes an audio-only stream, e.g. YouTube), using the service's `format_audio` selector (or the global default), you can use one of these proxy routes:
+
+- _audio_ will use the configured default proxy mode, audio only
+- _redirect-audio_ will behave like _redirect_, audio only
+- _proxy-audio_ will behave like _proxy_, audio only
+
+Starting with version 1.4.0, online playlists can also be switched individually to `audio` mode (via the Dashboard or via `mode = audio` in the playlist's section in `yt-dlna.conf`). This way, a YouTube playlist can act as a "Favorite Music" (or Podcasts) playlist - typically opening in your TV's or speaker's music player UI with artist metadata, lower bandwidth usage, and direct seeking and pausing. The same audio-only stream is also available via the _Audio only_ link in the playlist viewer to listen to or download directly in the browser.
+
 ## About the remultiplexing mode (``enable_remux``)
 
 Due to the very nature of the UPnP/DLNA protocol and especially limitations of older clients (such as TVs), **yt-dlna** needs to deliver plain, self-contained (pre-muxed) files accessible via HTTP/HTTPS, using codecs supported by most devices. This basically means: MP4 files with H.264 video and AAC audio, which most streaming services still provide - but for some of them, and most importantly, for YouTube, this unfortunately means limited media quality. For YouTube, the only MP4 stream URLs provided by the CDN are 360p MP4 files, which makes watching much less enjoyable. All higher quality streams are only available via MPEG-DASH, which means separate files for audio and video.
 
-For that reason, starting with version 1.1.0, a new **remultiplexing mode** has been introduced. This needs `ffmpeg` to be installed, and if it is enabled, it will automatically use it to remux the separate DASH streams to one single, progressive file (either in MPEG-TS or fragmented MP4 format) and deliver it to the client. All this is done on-the-fly and in-memory with zero disk writes, and works well already on very old hardware.
+For that reason, starting with version 1.1.0, a **remultiplexing mode** has been introduced to remux the separate DASH streams on-the-fly and in-memory (with zero disk writes) into one single stream (either MPEG-TS or fragmented MP4) and deliver it to the client.
 
-Which remultiplexing target format to choose depends on your clients. Many TVs only accept MPEG Transport Streams for non-seekable stream sources; when given an MP4 file, the assume they can seek it using Range Requests to find a `moov` atom, which will fail for the fragmented ('boxed') MP4 files **yt-dlna**'s remuxing can provide. So, the `remux_target_format = ts` will most likely be the right choice; however, if your client struggles with it (e.g. cuts off large portions at the beginning etc.) it might be worth a try to set it to `remux_target_format = mp4`.
+Starting with version 1.4.0, when using MPEG-TS (`remux_target_format = ts`, the default), a built-in TS muxer is used by default (`remux_use_internal_ts_muxer = yes`). This removes the dependency on FFmpeg for TS, starts playback faster, and enables pausing and seeking out of the box (both byte-range and DLNA `TimeSeekRange.dlna.org` time-seeking are supported). If a source stream is incompatible with the built-in muxer (e.g. not H.264/AAC fMP4 with a `sidx` index), **yt-dlna** automatically falls back to FFmpeg if installed.
+
+Only when using FFmpeg as a muxer (i.e. when explicitly selecting the `mp4` target format _or_ deliberately setting `remux_use_internal_ts_muxer = no`), `ffmpeg` must be installed and pausing and seeking will not work.
+
+Which remultiplexing target format to choose depends on your clients. Many TVs reject fragmented ('boxed') MP4 files because they expect to seek to a `moov` atom via Range Requests. So `remux_target_format = ts` will most likely be the right choice; however, if your client struggles with it (e.g. cuts off large portions at the beginning etc.) it might be worth trying `remux_target_format = mp4`.
 
 For many other services however, such as the German ARD Mediathek, KiKA, ZDF, and possibly others, this whole mechanism is not needed, as decently high-quality (Full HD, 1080p) video streams are also provided as plain MP4 files via HTTPS, which is perfect for most DLNA clients.
 
 ### When is remultiplexing done?
 
-If you enable the remultiplexing mode (`enable_remux`), remuxing is automatically done for all videos which aren't available in _at least_ the vertical resolution defined in `remux_threshold`, in which case the format selector defined in the `format_dash` option for the video's service is used. In other words: for services that do not have such an option set, remxuing is _never_ done, regardless of `enable_remux` and `remux_threshold`.
+If you enable the remultiplexing mode (`enable_remux`), remuxing is automatically done for all videos which aren't available in _at least_ the vertical resolution defined in `remux_threshold`, in which case the format selector defined in the `format_dash` option for the video's service is used. In other words: for services that do not have such an option set, remuxing is _never_ done, regardless of `enable_remux` and `remux_threshold`.
 
-In practice, it is mostly only needed for YouTube as of today, which is why in the example configuration file, `enable_remux` is enabled by default, and a `format_dash` string is configured _only_ for YouTube.
+In practice, it is mostly only needed for YouTube as of today, which is why in the example configuration file, `enable_remux` is enabled by default, and a `format_dash` string is configured _only_ for `auto` and `youtube`.
 
 If remuxing is not enabled or not necessary (e.g. because an MP4 is available with sufficient resolution), the configured proxy mode (`mode`) is used, i.e. ``redirect`` or ``proxy`` (see above).
 
@@ -290,9 +303,9 @@ These playlists can have a hierarchical structure and are viewed as (sub-)folder
 
 While the web UI will only allow for _creation_ of Custom Playlist files inside the `data/` folder, manual editing of the `playlist_file` option for that Custom Playlist will allow for .json files from outside there.
 
-The built-in editor supports creating and editing items and folders manually; however, for bulk-importing existing bookmark lists, you an also import .m3u/.m3u8 playlist files and Winamp.bm/Winamp.bm8 bookmark files into the selected folder.
+The built-in editor supports creating and editing items and folders manually; however, for bulk-importing existing bookmark lists, you can also import .m3u/.m3u8 playlist files and Winamp.bm/Winamp.bm8 bookmark files into the selected folder.
 
-Items in Custom Playlists will, by default, _not_ be resolved to CDN URLs via the built-in proxy. Instead, one of three specific modes (known as the **non-resolving proxy modes**) are available for them (configurable for each item, or each folder, or the whole playlist, where the setting will be inherited to the next sub-item if set to "inherit" there):
+Items in Custom Playlists will, by default, _not_ be resolved to CDN URLs via the built-in proxy. Instead, one of four specific modes (known as the **non-resolving proxy modes**) are available for them (configurable for each item, or each folder, or the whole playlist, where the setting will be inherited to the next sub-item if set to "inherit" there):
 
 - _bounce_ mode, which is like the _redirect_ mode but without CDN resolving (i.e. it will do a 302 redirect directly to the source URL defined in the Custom Playlist) - the client will see a proxy URL with a `/bounce/` route and will receive a HTTP 302 from there.
 - _reflect_ mode, which is like the _proxy_ mode but without CDN resolving (i.e. it will tunnel the bytes through the proxy thread) - the client will see a proxy URL with a `/reflect/` route and will receive the source bytes from there.
@@ -337,7 +350,7 @@ The **Play To** feature enables you to instantly play any video on your TV or ot
 
 - By using the `/play-to` URL of the Dashboard (accessible by the _Play To_ button on the _Overview_ page): this opens a mobile-friendly page where you can paste any video page URL, select a UPnP/DLNA renderer, and tap "Play on Renderer". It will near-instantly play on your TV.
 - By using one of the _Play To_ action links in the "View" page of any playlist, accessible via the _Playlists_ tab of the Dashboard. The _Play to TV_ link immediately sends the video to the last used (or configured default) renderer, while the _Play to..._ link allows you to select the renderer first.
-- By opening a video in the YouTube mobile app, selecing "Play on device" and then tapping on "yt-dlna Cast/UPnP Bridge". The Cast-to-UPnP bridge currently only works for the YouTube app and uses the open, UPnP-based DIAL (Discovery and Launch) protocol.
+- By opening a video in the YouTube mobile app, selecting "Play on device" and then tapping on "yt-dlna Cast/UPnP Bridge". The Cast-to-UPnP bridge currently only works for the YouTube app and uses the open, UPnP-based DIAL (Discovery and Launch) protocol. Via `dial_mode` in the Settings tab (or `yt-dlna.conf`), it can be switched between `default` and `audio` mode.
 
 ---
 
@@ -381,10 +394,10 @@ Additionally, a third mode of operation is _automatically_ selected (if enabled 
 (YouTube, ARD, etc.)    Get CDN URL  2  (Raspberry Pi, Linux)       1  (TV)
             │  │                                3 ▲
             │  │                                  │ Remuxing to single stream
- DASH audio │  │ DASH video                       │ (MPEG-TS or MP4) via FFmpeg
+ DASH audio │  │ DASH video                       │ (MPEG-TS or MP4)
             └──┴──────────────────────────────────┘
 ```
-For this remuxing mode to work, `ffmpeg` must be installed on the system. Remarkably, even this mode runs smoothly on a Raspberry Pi 1, at least if you don't attempt to stream multiple videos in parallel. You can select whether the remuxed stream should be in fragmented MP4 format or an MPEG Transport Stream (TS).
+You can select whether the remuxed stream should be an MPEG Transport Stream (TS) or fragmented MP4. For MPEG-TS (the default), the built-in seekable TS muxer handles this directly with no `ffmpeg` installation required, and supports pausing and seeking out of the box. Only when using FFmpeg as the muxer (i.e. selecting `mp4` as the target format, or setting `remux_use_internal_ts_muxer = no`), `ffmpeg` must be installed on the system, and pausing and seeking will not work because this operating mode relies on a (non-seekable) pipe through `ffmpeg`.
 
 ---
 
