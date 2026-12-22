@@ -1,4 +1,4 @@
-1.4.0 (not yet released)
+1.4.0 (2026-12-22)
 
 - New: Audio-only mode, enabling playback of just the audio track of e.g. a music video (saves bandwidth and allows for quicker startup and seeking)
 - New: Built-in TS muxer, enabling seeking and pausing, as well as a much faster start (used by default now instead of FFmpeg)
