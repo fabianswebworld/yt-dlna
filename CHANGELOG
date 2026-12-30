@@ -1,3 +1,16 @@
+1.5.0 (2026-12-30)
+
+- New: Subtitles, multiplexed as DVB bitmaps (ETSI EN 300 743) into MPEG-TS by the internal TS muxer, selectable via the Subtitle button of your TV
+- New: A new [Settings] menu with basic settings and toggles can be exposed via DLNA as virtual folder listing
+- New: The [Click to Refresh...] items can now be moved into virtual subfolders (to avoid resyncs if the client auto-previews the item under cursor), or disabled completely
+- Improved: Greatly improved UPnP/DLNA compatibility, e.g. with older Samsung (AllShare / ES-series) TVs and TechniSat DVB receivers
+- Improved: The virtual refresh trigger items now show a status during playlist refresh
+- Improved: File format for refresh/settings trigger "dummy" files is configurable for compatibility with the used client; several formats included (mp3, m4a, ts)
+- Improved: The server icon is now included and advertised in all DLNA-standard sizes and formats, so it is displayed on most clients now; the base icon file name is still configurable
+- Fixed: Custom Playlist entries could never be played on some UPnP clients
+- Fixed: Browsing into folders with characters like <, >, or & in their names was impossible on some UPnP clients
+- Fixed: Triggering a refresh for the same Custom Playlist multiple times could lead to concurrent resolve actions (this did not apply to Online Playlists)
+
 1.4.0 (2026-12-22)
 
 - New: Audio-only mode, enabling playback of just the audio track of e.g. a music video (saves bandwidth and allows for quicker startup and seeking)

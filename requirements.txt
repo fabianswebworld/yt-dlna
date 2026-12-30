@@ -1,3 +1,6 @@
 yt-dlp
 flask>=2.0.0
 requests>=2.25.0
+
+# Optional: Pillow for generating DVB (bitmap) subtitles
+# Pillow

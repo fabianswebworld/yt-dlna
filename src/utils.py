@@ -20,7 +20,7 @@ import yt_dlp
 import queue
 from collections import deque
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 # step up one level to application root where config and data folders reside
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +58,32 @@ STREAM_STATS = {
     'proxied': 0,
     'remuxed': 0
 }
+
+_update_id_lock = threading.Lock()
+_SYSTEM_UPDATE_ID = int(time.time()) & 0xFFFFFFFF
+_update_id_callback = None
+
+def set_system_update_callback(cb):
+    global _update_id_callback
+    with _update_id_lock:
+        _update_id_callback = cb
+
+def get_system_update_id():
+    with _update_id_lock:
+        return _SYSTEM_UPDATE_ID
+
+def bump_system_update_id():
+    global _SYSTEM_UPDATE_ID
+    with _update_id_lock:
+        _SYSTEM_UPDATE_ID = (_SYSTEM_UPDATE_ID + 1) & 0xFFFFFFFF
+        new_id = _SYSTEM_UPDATE_ID
+        cb = _update_id_callback
+    if cb:
+        try:
+            cb(new_id)
+        except Exception:
+            pass
+    return new_id
 
 def xml_escape(text):
     """Utility to escape special characters for XML/HTML safe output."""
@@ -532,6 +558,24 @@ def get_stream_pattern():
         pattern = config.get('proxy', 'proxy_url_pattern', fallback='/play/{service}/{video_id}')
     return pattern
 
+DUMMY_FORMATS = {
+    'mp3': ('dummy.mp3', 'audio/mpeg', 'http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000', 'DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000', 'object.item.audioItem.musicTrack'),
+    'm4a': ('dummy.m4a', 'audio/mp4', 'http-get:*:audio/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000', 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000', 'object.item.audioItem.musicTrack'),
+    'ts': ('dummy.ts', 'video/mpeg', 'http-get:*:video/mpeg:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000', 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000', 'object.item.videoItem.movie'),
+}
+
+def get_dummy_info(fmt_override=None):
+    """Returns (path, mime, protocol_info, content_features, upnp_class) for dummy_format."""
+    fmt = (fmt_override or load_config().get('dlna', 'dummy_format', fallback='mp3')).strip().lower() or 'mp3'
+    if fmt not in DUMMY_FORMATS:
+        fmt = 'mp3'
+    fname, mime, proto, features, upnp_class = DUMMY_FORMATS[fmt]
+    path = os.path.join(SCRIPT_DIR, 'assets', fname)
+    if fmt != 'mp3' and not os.path.exists(path):
+        fname, mime, proto, features, upnp_class = DUMMY_FORMATS['mp3']
+        path = os.path.join(SCRIPT_DIR, 'assets', fname)
+    return path, mime, proto, features, upnp_class
+
 def get_mode_url_pattern(mode='default'):
     config = load_config()
     mode = (mode or 'default').strip().lower()
@@ -599,6 +643,7 @@ def refresh_library_proxy_urls():
         if changed:
             replace_save_json(JSON_PATH, library, indent=4)
             get_library(force_reload=True)
+            bump_system_update_id()
             log(_LOG_SRC, "Updated proxy URLs in playlists.json to match configuration.", "library", level=4)
 
 def format_duration_display(seconds):
@@ -791,8 +836,6 @@ def format_item_title(entry, enum_idx=1):
 
 # --- CDN URL cache helpers ---
 
-# --- CDN URL cache helpers ---
-
 def normalize_cache_key(video_id):
     """Normalizes standard YouTube video URLs to their 11-char ID for consistent urlcache keys."""
     if not video_id:
@@ -958,6 +1001,7 @@ def purge_playlist_library():
             return False
         _LIBRARY_CACHE = {}
         _LIBRARY_MTIME = os.path.getmtime(JSON_PATH) if os.path.exists(JSON_PATH) else 0
+        bump_system_update_id()
 
     log(_LOG_SRC, "Playlist library purged successfully.", "library", type='S')
     return True

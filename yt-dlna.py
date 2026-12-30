@@ -211,6 +211,41 @@ def main():
             utils.update_config_single_key('general', 'config_version', '1.4', add_to_top=True)
             cfg_version = (1, 4)
 
+        # v1.5: add [subtitles] section defaults and DLNA settings menu toggle
+        if cfg_version < (1, 5):
+            if config.has_section('dlna'):
+                for k, v in (
+                    ('enable_refresh_items', 'yes'),
+                    ('refresh_in_subfolder', 'yes'),
+                    ('enable_settings_menu', 'yes'),
+                    ('dummy_format', 'mp3'),
+                ):
+                    if k not in config['dlna']:
+                        utils.update_config_single_key('dlna', k, v)
+
+            if not config.has_section('subtitles'):
+                for k, v in (
+                    ('enable_subtitles', 'yes'),
+                    ('languages', 'en,de'),
+                    ('allow_auto', 'yes'),
+                    ('include_multiple_languages', 'no'),
+                    ('font_path', 'assets/fonts/teletext-decoder.ttf'),
+                    ('font_size', '32'),
+                    ('line_spacing', ''),
+                    ('style', 'box'),
+                    ('box_opacity', '0.7'),
+                    ('dropshadow_opacity', '0.6'),
+                    ('outline_opacity', '1.0'),
+                    ('text_opacity', '1.0'),
+                    ('brightness', '1.0'),
+                    ('bottom_margin', '0.07'),
+                    ('max_resolution', '1280x720'),
+                ):
+                    utils.update_config_single_key('subtitles', k, v)
+
+            utils.update_config_single_key('general', 'config_version', '1.5', add_to_top=True)
+            cfg_version = (1, 5)
+
         if cfg_version > old_cfg_version:
             utils.log(_LOG_SRC, f"Upgrade notice: Settings migrated, config_version set to {cfg_version[0]}.{cfg_version[1]}.", "init", level=2, type='S')
             config = utils.load_config(force_reload=True)

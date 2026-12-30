@@ -27,6 +27,14 @@ def is_busy():
     with _sync_lock:
         return len(_currently_syncing) > 0
 
+def is_syncing(playlist_name=None):
+    """Returns True if the given playlist (or any playlist if None) is currently syncing."""
+    if not playlist_name:
+        return is_busy()
+    key = playlist_name.lower()
+    with _sync_lock:
+        return (key in _currently_syncing) or (f"custom:{key}" in _currently_syncing)
+
 def run_sync(targets=None):
     config = utils.load_config()
     base_url = utils.get_stream_base_url()
@@ -238,6 +246,7 @@ def run_sync(targets=None):
                         ordered_library[f_name] = disk_library[f_name]
 
                 utils.replace_save_json(utils.JSON_PATH, ordered_library, indent=4)
+                utils.bump_system_update_id()
 
             utils.log(_LOG_SRC, f"Playlist '{folder_name}' synchronized.", type='S')
             utils.get_library(force_reload=True)
@@ -289,10 +298,21 @@ def run_sync(targets=None):
                 collect_resolving(nodes_to_check, root_mode)
 
                 if items_by_service:
-                    utils.log(_LOG_SRC, f"Pre-caching Custom Playlist '{cpl_name}'...", "cache")
-                    for (srv, is_audio), urls in items_by_service.items():
-                        proxy.resolve_cdn_urls_batch(urls, service_name=srv, min_remaining_ttl=global_interval, force_audio=is_audio)
-                    utils.log(_LOG_SRC, f"CDN URL cache updated for Custom Playlist '{cpl_name}'.", "cache", type='S')
+                    custom_key = f"custom:{cpl_name.lower()}"
+                    with _sync_lock:
+                        if custom_key in _currently_syncing:
+                            utils.log(_LOG_SRC, f"Custom Playlist '{cpl_name}' is currently being refreshed. Skipping.", "cache", level=2)
+                            continue
+                        _currently_syncing.add(custom_key)
+                    try:
+                        utils.log(_LOG_SRC, f"Pre-caching Custom Playlist '{cpl_name}'...", "cache")
+                        for (srv, is_audio), urls in items_by_service.items():
+                            proxy.resolve_cdn_urls_batch(urls, service_name=srv, min_remaining_ttl=global_interval, force_audio=is_audio)
+                        utils.bump_system_update_id()
+                        utils.log(_LOG_SRC, f"CDN URL cache updated for Custom Playlist '{cpl_name}'.", "cache", type='S')
+                    finally:
+                        with _sync_lock:
+                            _currently_syncing.discard(custom_key)
 
             except Exception as e:
                 utils.log(_LOG_SRC, f"Error pre-caching Custom Playlist '{cpl_name}': {e}", "cache", level=1, type='E')
@@ -309,6 +329,7 @@ def rename_playlist_data(old_name, new_name):
         if old_name in library:
             library[new_name] = library.pop(old_name)
             utils.replace_save_json(utils.JSON_PATH, library, indent=4)
+            utils.bump_system_update_id()
             utils.log(_LOG_SRC, f"Library entry renamed: '{old_name}' -> '{new_name}'")
 
 if __name__ == "__main__":

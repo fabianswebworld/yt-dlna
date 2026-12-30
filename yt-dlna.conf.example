@@ -8,7 +8,7 @@
 
 [general]
 # configuration file schema version
-config_version = 1.4
+config_version = 1.5
 
 # logging verbosity
 # 0: quiet, 1: errors, 2: warnings, 3: info (default), 4: verbose, 5: debug
@@ -86,13 +86,13 @@ proxy_url_pattern_bounce = /bounce/{video_id}
 # source URL directly (without any CDN resolving)
 proxy_url_pattern_reflect = /reflect/{video_id}
 
-# enable on-the-fly remultiplexing via FFmpeg if quality of available progressive MP4
+# enable on-the-fly remultiplexing if quality of available progressive MP4
 # is below remux_threshold; otherwise, the selected mode above is used (note that on services
 # where remultiplexing is desired, you need to set appropriate format_dash options)
 enable_remux = yes
 
 # minimum vertical resolution height in pixels (e.g. 720 or 1080) to require for MP4;
-# if progressive MP4 is below this threshold, yt-dlna uses FFmpeg DASH remuxing;
+# if progressive MP4 is below this threshold, yt-dlna uses DASH remuxing;
 # if not set or set to 0, then remuxing is always done, as long as the service has
 # a format_dash selector
 remux_threshold = 720
@@ -122,6 +122,9 @@ default_cache_ttl = 14400
 dlna_ip = 0.0.0.0
 dlna_port = 8200
 friendly_name = yt-dlna Media Server
+
+# path to the server icon file (PNG format); if matching -48/-120.png and .jpg
+# sibling files exist next to it, they are automatically advertised as well
 icon = assets/yt-dlna.png
 
 # Unique Device Name UUID for UPnP/DLNA discovery (auto-generated if empty)
@@ -151,6 +154,71 @@ dial_mode =
 
 # UDN UUID or name of the preferred default renderer (empty = last used/first found)
 default_renderer = 
+
+# format for silent dummy files used by refresh, settings, and 'hit' triggers:
+# 'mp3' (default), 'm4a', or 'ts' (loads assets/dummy.<mp3|m4a|ts>)
+dummy_format = mp3
+
+# enable the "[Click to Refresh...]" items to be exposed via UPnP, and
+# whether they should be single items in the playlist folders, or inside
+# a special subfolder within the playlist, avoiding accidental triggers
+# on clients which always play a preview of the item under cursor
+enable_refresh_items = yes
+refresh_in_subfolder = yes
+
+# enable a "[Settings]" menu to be exposed via UPnP, giving access to basic
+# toggles like sync on/off, DIAL default/audio mode, subtitles on/off
+enable_settings_menu = yes
+
+
+# -----------------------------------------------------------------------------
+# --- [subtitles] subtitle settings (internal TS muxer only) ---
+# -----------------------------------------------------------------------------
+
+[subtitles]
+# enable muxing YT subtitles as DVB bitmap subtitles into MPEG-TS streams;
+# requires Pillow ('sudo apt install python3-pil' or 'pip install Pillow') and
+# only applies when remux_use_internal_ts_muxer = yes
+enable_subtitles = yes
+
+# comma-separated preferred subtitle languages (ISO 639-1, e.g. en,de);
+# when include_multiple_languages = no, the spoken original audio language is
+# preferred if it appears in this list
+languages = en,de
+
+# fall back to YT auto-generated captions if no manual subtitles exist
+allow_auto = yes
+
+# include all languages from the 'languages' option above as
+# separate, selectable DVB tracks (max. 4)
+include_multiple_languages = no
+
+# path to TTF font file (relative to script directory, or absolute)
+font_path = assets/fonts/teletext-decoder.ttf
+
+# font size in pixels rendered into max_resolution (scales down on smaller/SD videos)
+font_size = 32
+
+# pixel gap between lines/boxes (empty = auto)
+line_spacing = 
+
+# subtitle background/edge style: 'box', 'dropshadow', 'outline', or 'none'
+style = box
+
+# opacity controls (0.0 = transparent, 1.0 = opaque)
+box_opacity = 0.7
+dropshadow_opacity = 0.6
+outline_opacity = 1.0
+text_opacity = 1.0
+
+# foreground brightness (0.0 - 1.0; useful for dimming white text on HDR)
+brightness = 1.0
+
+# distance from bottom edge as a fraction of canvas height (e.g. 0.07 = 7%)
+bottom_margin = 0.07
+
+# maximum subtitle canvas size (WxH, e.g. 1280x720, empty = native video size)
+max_resolution = 1280x720
 
 
 # -----------------------------------------------------------------------------

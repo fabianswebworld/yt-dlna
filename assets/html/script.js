@@ -42,6 +42,7 @@ function initDashboard() {
     document.getElementById('settings-form').addEventListener('submit', saveParsedSettings);
     document.getElementById('btn-purge-cache')?.addEventListener('click', purgeCdnUrlCache);
     document.getElementById('btn-purge-library')?.addEventListener('click', purgePlaylistLibrary);
+    document.getElementById('btn-purge-renderers')?.addEventListener('click', purgeRenderers);
 
     document.querySelectorAll('.sub-tab-btn').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -469,6 +470,14 @@ function openDeleteModal(type, id) {
         titleEl.textContent = 'Purge CDN URL cache';
         descEl.innerHTML = '<strong>Are you sure you want to purge the CDN URL cache?</strong><br /><br />All CDN URLs will have to be re-resolved. This will happen automatically on next playback, or on playlist sync if the <i>Proactively pre-cache CDN URLs during sync</i> setting is enabled on the Settings tab.';
         if (confirmBtn) confirmBtn.textContent = 'Yes, purge cache';
+    } else if (type === 'renderers') {
+        titleEl.textContent = 'Purge cached renderers';
+        descEl.textContent = 'Remove all discovered UPnP renderers except the configured default and most recently used?';
+        if (confirmBtn) confirmBtn.textContent = 'Yes, purge renderers';
+    } else if (type === 'subtitles-sync') {
+        titleEl.textContent = 'Resolve subtitle URLs';
+        descEl.textContent = 'After changing the list of preferred subtitle languages, it is recommended to resolve subtitle URLs for all (possibly newly added) languages. Do you want to do this now?';
+        if (confirmBtn) confirmBtn.textContent = 'Yes, resolve subtitle URLs';
     }
     
     document.getElementById('modal-delete').classList.remove('hidden');
@@ -486,6 +495,10 @@ async function confirmDeletion() {
         await executePurgeLibrary();
     } else if (type === 'urlcache') {
         await executePurgeCdnUrlCache();
+    } else if (type === 'renderers') {
+        await executePurgeRenderers();
+    } else if (type === 'subtitles-sync') {
+        await triggerSync(id);
     }
     document.getElementById('modal-delete').classList.add('hidden');
     pendingDeletion = { type: null, id: null };
@@ -1276,6 +1289,7 @@ function renderSettingsForm(configData) {
 
     const general = configData.general || {}; // New [general] section
     const proxy = configData.proxy || {};
+    const subs = configData.subtitles || {};
     const dlna = configData.dlna || {};
     const syncCfg = configData.sync || {};
     const ytdlp = configData['yt-dlp'] || {};
@@ -1375,6 +1389,7 @@ function renderSettingsForm(configData) {
                 <div class="form-group">
                     <label>Icon path</label>
                     <input type="text" name="dlna.icon" value="${escapeHtml(dlna.icon || 'assets/yt-dlna.png')}">
+                    <p class="card-desc margin-top">If matching -48/-120.png and .jpg sibling files exist next to it, they are automatically advertised as well (DLNA standard sizes).</p>
                 </div>
                 <div class="form-group">
                     <label>DLNA Server UDN (Unique Device Name)</label>
@@ -1427,6 +1442,133 @@ function renderSettingsForm(configData) {
                     <label>DIAL Screen ID Secret</label>
                     <input type="text" name="dlna.dial_screen_id_secret" value="${escapeHtml(dlna.dial_screen_id_secret || '')}">
                     <p class="card-desc margin-top">To auto-generate a new valid ID/secret pair via YouTube, clear either field above and restart the daemon.</p>
+                </div>
+                <div class="form-group margin-top">
+                    <label>Dummy trigger file format</label>
+                    <select name="dlna.dummy_format">
+                        <option value="mp3" ${(!dlna.dummy_format || dlna.dummy_format === 'mp3') ? 'selected' : ''}>mp3 (audio/mpeg)</option>
+                        <option value="m4a" ${dlna.dummy_format === 'm4a' ? 'selected' : ''}>m4a (audio/mp4)</option>
+                        <option value="ts" ${dlna.dummy_format === 'ts' ? 'selected' : ''}>ts (video/mpeg)</option>
+                    </select>
+                </div>
+                <div class="switch-container margin-top">
+                    <span class="switch-label">Expose "[Click to Refresh...]" items in UPnP/DLNA folders</span>
+                    <label class="switch">
+                        <input type="checkbox" name="dlna.enable_refresh_items" ${dlna.enable_refresh_items !== 'no' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="switch-container margin-top">
+                    <span class="switch-label">Place refresh items inside a subfolder (avoids accidental triggers on auto-preview clients)</span>
+                    <label class="switch">
+                        <input type="checkbox" name="dlna.refresh_in_subfolder" ${dlna.refresh_in_subfolder !== 'no' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="switch-container margin-top">
+                    <span class="switch-label">Expose "[Settings]" toggle menu in UPnP/DLNA root folder</span>
+                    <label class="switch">
+                        <input type="checkbox" name="dlna.enable_settings_menu" ${dlna.enable_settings_menu !== 'no' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+            </div>
+        </div>
+
+        <div class="card margin-top">
+            <h3>Subtitle settings (DVB bitmap)</h3>
+            <p class="card-desc">Muxes subtitles as selectable DVB bitmap tracks into MPEG-TS streams (only applies when using the built-in TS muxer; requires Pillow).</p>
+            <div class="form-stack">
+                <div class="switch-container">
+                    <span class="switch-label">Enable DVB subtitles</span>
+                    <label class="switch">
+                        <input type="checkbox" name="subtitles.enable_subtitles" ${subs.enable_subtitles !== 'no' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="form-group">
+                    <label>Preferred languages (comma-separated ISO 639-1, e.g. en,de)</label>
+                    <input type="text" name="subtitles.languages" data-initial-langs="${escapeHtml(subs.languages || 'en,de')}" value="${escapeHtml(subs.languages || 'en,de')}">
+                </div>
+                <div class="switch-container">
+                    <span class="switch-label">Allow auto-generated captions if manual subtitles are unavailable</span>
+                    <label class="switch">
+                        <input type="checkbox" name="subtitles.allow_auto" ${subs.allow_auto !== 'no' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="switch-container">
+                    <span class="switch-label">Include all preferred languages (max. 4) as separate selectable tracks</span>
+                    <label class="switch">
+                        <input type="checkbox" name="subtitles.include_multiple_languages" ${subs.include_multiple_languages === 'yes' ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Subtitle style</label>
+                        <select name="subtitles.style">
+                            <option value="none" ${subs.style === 'none' ? 'selected' : ''}>none (plain text)</option>
+                            <option value="box" ${(!subs.style || subs.style === 'box') ? 'selected' : ''}>box (semi-transparent black box)</option>
+                            <option value="dropshadow" ${subs.style === 'dropshadow' ? 'selected' : ''}>dropshadow (2-level drop shadow)</option>
+                            <option value="outline" ${subs.style === 'outline' ? 'selected' : ''}>outline (black outline)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Font file path (TTF)</label>
+                        <select name="subtitles.font_path" id="subtitles-font-path"></select>
+                        <p class="card-desc margin-top">Lists all .ttf files in the assets/fonts/ folder. To use a custom path elsewhere, set <code>font_path</code> in <code>yt-dlna.conf</code>.</p>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Font size (px at maximum canvas resolution)</label>
+                        <input type="number" name="subtitles.font_size" min="14" max="120" value="${subs.font_size || 32}">
+                    </div>
+                    <div class="form-group">
+                        <label>Line spacing (px, empty = auto)</label>
+                        <input type="number" name="subtitles.line_spacing" min="-20" max="60" value="${subs.line_spacing !== undefined ? subs.line_spacing : ''}">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Maximum canvas resolution (WxH, empty = native)</label>
+                        <input type="text" name="subtitles.max_resolution" value="${escapeHtml(subs.max_resolution || '')}">
+                    </div>
+                    <div class="form-group">
+                        <label>Bottom margin (fraction, e.g. 0.07)</label>
+                        <input type="number" name="subtitles.bottom_margin" min="0" max="0.4" step="0.01" value="${subs.bottom_margin !== undefined ? subs.bottom_margin : '0.07'}">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Box opacity (0.0 - 1.0)</label>
+                        <input type="number" name="subtitles.box_opacity" min="0" max="1" step="0.05" value="${subs.box_opacity !== undefined ? subs.box_opacity : '0.7'}">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Drop shadow opacity (0.0 - 1.0)</label>
+                        <input type="number" name="subtitles.dropshadow_opacity" min="0" max="1" step="0.05" value="${subs.dropshadow_opacity !== undefined ? subs.dropshadow_opacity : '0.6'}">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Outline opacity (0.0 - 1.0)</label>
+                        <input type="number" name="subtitles.outline_opacity" min="0" max="1" step="0.05" value="${subs.outline_opacity !== undefined ? subs.outline_opacity : '1.0'}">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Text opacity (0.0 - 1.0)</label>
+                        <input type="number" name="subtitles.text_opacity" min="0" max="1" step="0.05" value="${subs.text_opacity !== undefined ? subs.text_opacity : '1.0'}">
+                    </div>
+                    <div class="form-group">
+                        <label>Text brightness (0.0 - 1.0)</label>
+                        <input type="number" name="subtitles.brightness" min="0" max="1" step="0.05" value="${subs.brightness !== undefined ? subs.brightness : '1.0'}">
+                    </div>
                 </div>
             </div>
         </div>
@@ -1503,6 +1645,36 @@ function renderSettingsForm(configData) {
         </div>
     `;
 
+    // asynchronously populate subtitle fonts from /api/fonts
+    const fontSelect = document.getElementById('subtitles-font-path');
+    if (fontSelect) {
+        const savedFont = (subs.font_path || 'assets/fonts/teletext-decoder.ttf').trim();
+        fetch('/api/fonts')
+            .then(res => res.json())
+            .then(data => {
+                const fonts = (data.status === 'success' && Array.isArray(data.fonts)) ? data.fonts : [];
+                let foundSaved = false;
+                fonts.forEach(f => {
+                    const opt = document.createElement('option');
+                    opt.value = f;
+                    opt.textContent = f;
+                    if (f === savedFont) {
+                        opt.selected = true;
+                        foundSaved = true;
+                    }
+                    fontSelect.appendChild(opt);
+                });
+                if (savedFont && !foundSaved) {
+                    const opt = document.createElement('option');
+                    opt.value = savedFont;
+                    opt.textContent = `${savedFont} (custom, from config)`;
+                    opt.selected = true;
+                    fontSelect.appendChild(opt);
+                }
+            })
+            .catch(() => {});
+    }
+
     // asynchronously populate default renderers from /api/renderers
     const rendererSelect = document.getElementById('dlna-default-renderer');
     if (rendererSelect) {
@@ -1543,6 +1715,11 @@ async function saveParsedSettings(e) {
     const newSyncState = syncCheckbox ? syncCheckbox.checked : true;
     const schedulerStateChanged = (initialSyncSchedulerState !== newSyncState);
 
+    const langInput = form.querySelector('input[name="subtitles.languages"]');
+    const prevLangs = langInput ? (langInput.getAttribute('data-initial-langs') || '').trim().toLowerCase() : '';
+    const newLangs = langInput ? langInput.value.trim().toLowerCase() : '';
+    const subLangsChanged = Boolean(langInput && prevLangs !== newLangs);
+
     const inputs = form.querySelectorAll('input, select');
     inputs.forEach(input => {
         const parts = input.name.split('.');
@@ -1561,9 +1738,27 @@ async function saveParsedSettings(e) {
         const restartModal = document.getElementById('modal-restart');
         restartModal.querySelector('h2').textContent = "Restart required";
         restartModal.querySelector('.modal-desc').innerHTML = 
-            "You have changed the <strong>Enable background playlist sync scheduler</strong> setting. Enabling or disabling scheduled sync will only take effect after the daemon is restarted.<br /><br />Restart daemon now?";
+            "You have changed the <strong>Enable automatic playlist sync scheduler</strong> setting. Enabling or disabling scheduled sync will only take effect after the daemon is restarted.<br /><br />Restart daemon now?";
         restartModal.classList.remove('hidden');
         initialSyncSchedulerState = newSyncState;
+    } else if (subLangsChanged) {
+        const defService = ((parsedConfigData['playlists'] && parsedConfigData['playlists']['default_service']) || 'auto').trim().toLowerCase();
+        const resolvedServices = parsedConfigData['resolved_services'] || {};
+        const targets = [];
+        Object.keys(parsedConfigData).forEach(sec => {
+            if (!sec.startsWith('playlists:')) return;
+            const opts = parsedConfigData[sec] || {};
+            if (opts['enabled'] === 'no') return;
+            const srv = (opts['service'] || defService).trim().toLowerCase();
+            const srvResolved = resolvedServices[srv] || {};
+            const hasDash = Boolean((srvResolved['format_dash'] || '').trim());
+            if (srv === 'auto' || hasDash) {
+                targets.push(sec.replace('playlists:', ''));
+            }
+        });
+        if (targets.length > 0) {
+            openDeleteModal('subtitles-sync', targets.join(','));
+        }
     }
 }
 
@@ -1810,6 +2005,25 @@ async function executePurgeCdnUrlCache() {
 
 function purgePlaylistLibrary() {
     openDeleteModal('library', 'library');
+}
+
+function purgeRenderers() {
+    openDeleteModal('renderers', 'renderers');
+}
+
+async function executePurgeRenderers() {
+    try {
+        const res = await fetch('/api/renderers/purge', { method: 'POST' });
+        const data = await res.json();
+        if (data.status === 'success') {
+            showToast(data.message);
+            await fetchParsedConfig();
+        } else {
+            showToast(data.message || 'Failed to purge list of renderers', true);
+        }
+    } catch (err) {
+        showToast('Error connecting to server', true);
+    }
 }
 
 async function executePurgeLibrary() {

@@ -12,12 +12,14 @@ import struct
 import threading
 from collections import OrderedDict
 import requests
+import dvb_sub
 
 TS_PKT_SIZE = 188
 PID_PAT = 0x0000
 PID_PMT = 0x1000
 PID_VIDEO = 0x0100
 PID_AUDIO = 0x0101
+PID_SUB_BASE = 0x0102
 PID_NULL = 0x1FFF
 
 BASE_PTS_90K = 126000  # 1.4s lead so PCR < DTS <= PTS never underflows
@@ -59,15 +61,17 @@ def _build_pat_payload():
     payload = b'\x00' + body + struct.pack('>I', _crc32_mpeg2(body))
     return payload + b'\xff' * (184 - len(payload))
 
-def _build_pmt_payload():
-    body = struct.pack(
-        '>BHHBBBHHBHHBHH',
-        0x02, 0xB017,
-        0x0001, 0xC1, 0x00, 0x00,
-        0xE000 | PID_VIDEO, 0xF000,
-        0x1B, 0xE000 | PID_VIDEO, 0xF000,  # H.264 video
-        0x0F, 0xE000 | PID_AUDIO, 0xF000,  # AAC ADTS audio
-    )
+def _build_pmt_payload(sub_streams=None):
+    es_video = struct.pack('>BHH', 0x1B, 0xE000 | PID_VIDEO, 0xF000)  # H.264 video
+    es_audio = struct.pack('>BHH', 0x0F, 0xE000 | PID_AUDIO, 0xF000)  # AAC ADTS audio
+    es_subs = b''
+    if sub_streams:
+        for st in sub_streams:
+            lang_3 = dvb_sub.iso639_2(st['lang']).encode('ascii')[:3]
+            sub_desc = struct.pack('>BB3sBHH', 0x59, 8, lang_3, 0x10, dvb_sub.PAGE_ID, dvb_sub.PAGE_ID)
+            es_subs += struct.pack('>BHH', 0x06, 0xE000 | st['pid'], 0xF000 | len(sub_desc)) + sub_desc
+    tail = struct.pack('>HBBBHH', 0x0001, 0xC1, 0x00, 0x00, 0xE000 | PID_VIDEO, 0xF000) + es_video + es_audio + es_subs
+    body = struct.pack('>BH', 0x02, 0xB000 | (len(tail) + 4)) + tail
     payload = b'\x00' + body + struct.pack('>I', _crc32_mpeg2(body))
     return payload + b'\xff' * (184 - len(payload))
 
@@ -203,6 +207,8 @@ def _parse_moov(buf, start, end):
         elif btype == b'stsd':
             for sp, st, sh, ss, send, _ in _iter_boxes(buf, pos + hdr + 8, bend):
                 info['sample_entry'] = st
+                if st in (b'avc1', b'avc3') and sp + sh + 28 <= send:
+                    info['width'], info['height'] = struct.unpack_from('>HH', buf, sp + sh + 24)
                 child_start = sp + sh + (78 if st in (b'avc1', b'avc3') else 28 if st == b'mp4a' else 0)
                 if child_start < send:
                     for cp, ct, ch, cs, cend, _ in _iter_boxes(buf, child_start, send):
@@ -453,7 +459,7 @@ def _build_psi_pkt(pid, payload):
 class VirtualTSMuxer:
     """Deterministic segmented virtual MPEG-TS muxer over seekable fMP4 DASH URLs."""
 
-    def __init__(self, v_url, a_url):
+    def __init__(self, v_url, a_url, sub_tracks=None, sub_cfg=None):
         self.v_url = v_url
         self.a_url = a_url
         self._sess = requests.Session()
@@ -471,6 +477,9 @@ class VirtualTSMuxer:
         self.aac_sf_idx = self.a_moov['esds']['sf_idx']
         self.aac_chan = self.a_moov['esds']['chan_cfg']
 
+        self._sub_streams = self._init_sub_streams(sub_tracks, sub_cfg) if sub_tracks and sub_cfg else []
+        self._pmt_payload = _build_pmt_payload(self._sub_streams) if self._sub_streams else _PMT_PAYLOAD
+
         # compute max audio byte rate across all sidx segments for safe slot sizing
         a_max_bps = max(
             (s['size'] / (s['dur'] / self.a_ts)) for s in self.a_segs if s['dur'] > 0
@@ -479,6 +488,7 @@ class VirtualTSMuxer:
         # pre-compute deterministic virtual byte slot map driven by video sidx segments
         self.slots = []
         v_off = 0
+        n_subs = len(self._sub_streams)
         for idx, vseg in enumerate(self.v_segs):
             dur_s = vseg['dur'] / self.v_ts
             v_raw = vseg['size']
@@ -492,8 +502,9 @@ class VirtualTSMuxer:
 
             # generous per-frame/PSI/PCR overhead (handles static/quiet low-bitrate scenes too)
             frame_overhead = int(math.ceil(dur_s * 60)) * 240 + int(math.ceil(dur_s * 8)) * 220 + 24576
+            sub_allowance = n_subs * max(49152, int(math.ceil(dur_s * 10240))) if n_subs else 0
             ts_hdr_overhead = int((v_raw + a_raw_bound) * 0.06)
-            slot_size = ((v_raw + a_raw_bound + frame_overhead + ts_hdr_overhead + TS_PKT_SIZE - 1) // TS_PKT_SIZE) * TS_PKT_SIZE
+            slot_size = ((v_raw + a_raw_bound + frame_overhead + sub_allowance + ts_hdr_overhead + TS_PKT_SIZE - 1) // TS_PKT_SIZE) * TS_PKT_SIZE
 
             t0_90k = (vseg['start_dts'] * 90000) // self.v_ts
             t1_90k = (vseg['end_dts'] * 90000) // self.v_ts
@@ -516,6 +527,95 @@ class VirtualTSMuxer:
         except Exception:
             pass
 
+    def _init_sub_streams(self, sub_tracks, sub_cfg):
+        if not dvb_sub.PILLOW_AVAILABLE:
+            return []
+        font_path = sub_cfg.get('font_path', '')
+        if not font_path:
+            return []
+        vid_w = self.v_moov.get('width') or 1920
+        vid_h = self.v_moov.get('height') or 1080
+        can_w, can_h, ref_h = dvb_sub.compute_canvas(vid_w, vid_h, sub_cfg.get('max_resolution', ''))
+        try:
+            enc = dvb_sub.DVBSubEncoder(
+                can_w,
+                can_h,
+                font_path,
+                font_size=sub_cfg.get('font_size', 32),
+                ref_h=ref_h,
+                bottom_margin=sub_cfg.get('bottom_margin', 0.07),
+                line_spacing=sub_cfg.get('line_spacing'),
+                style=sub_cfg.get('style', 'box'),
+                box_opacity=sub_cfg.get('box_opacity', 0.7),
+                dropshadow_opacity=sub_cfg.get('dropshadow_opacity', 0.6),
+                outline_opacity=sub_cfg.get('outline_opacity', 1.0),
+                text_opacity=sub_cfg.get('text_opacity', 1.0),
+                brightness=sub_cfg.get('brightness', 1.0),
+            )
+        except Exception:
+            return []
+
+        streams = []
+        for idx, tr in enumerate(sub_tracks):
+            sub_url = tr.get('url')
+            if not sub_url:
+                continue
+            try:
+                sr = self._sess.get(sub_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=(5, 10))
+                if sr.status_code != 200:
+                    continue
+                cues = dvb_sub.parse_subtitle_cues(sr.text, tr.get('ext', 'json3'))
+                if not cues:
+                    continue
+            except Exception:
+                continue
+            streams.append({
+                'pid': PID_SUB_BASE + idx,
+                'lang': tr.get('lang', 'und'),
+                'cues': cues,
+                'enc': enc,
+                'pes_cache': {},
+                'clear_cache': {},
+            })
+        return streams
+
+    def _get_sub_events_for_window(self, t0_90k, t1_90k, is_first):
+        if not self._sub_streams:
+            return []
+        events = []
+        for st in self._sub_streams:
+            pid = st['pid']
+            cues = st['cues']
+            enc = st['enc']
+            pes_cache = st['pes_cache']
+            clear_cache = st['clear_cache']
+            for c_idx, (s_ms, e_ms, styled_lines) in enumerate(cues):
+                cs = s_ms * 90
+                ce = e_ms * 90
+                if ce <= t0_90k:
+                    continue
+                if cs >= t1_90k:
+                    break
+                # emit cue if it starts in this segment or is already active across segment start
+                emit_t = t0_90k if cs < t0_90k else cs
+                ver_show = (c_idx * 2) & 0x0F
+                pes = pes_cache.get(c_idx)
+                if pes is None:
+                    pes = enc.encode_cue(styled_lines, ver=ver_show)
+                    pes_cache[c_idx] = pes
+                events.append((BASE_PTS_90K + emit_t, 2, BASE_PTS_90K + emit_t, False, (pid, pes)))
+                # emit clear display set if cue ends inside this segment with a gap before the next cue
+                if t0_90k < ce <= t1_90k:
+                    next_s = cues[c_idx + 1][0] * 90 if (c_idx + 1) < len(cues) else None
+                    if next_s is None or (next_s - ce) > 4500:
+                        ver_clr = (c_idx * 2 + 1) & 0x0F
+                        cpes = clear_cache.get(ver_clr)
+                        if cpes is None:
+                            cpes = enc.encode_clear(ver=ver_clr)
+                            clear_cache[ver_clr] = cpes
+                        events.append((BASE_PTS_90K + ce, 2, BASE_PTS_90K + ce, False, (pid, cpes)))
+        return events
+
     def try_update_streams(self, new_mux):
         """Swaps upstream URLs/session from new_mux if container layout is identical."""
         if (
@@ -529,6 +629,7 @@ class VirtualTSMuxer:
             or new_mux.aac_chan != self.aac_chan
             or new_mux.v_segs != self.v_segs
             or new_mux.a_segs != self.a_segs
+            or len(new_mux._sub_streams) != len(self._sub_streams)
         ):
             return False
         with self._lock:
@@ -647,14 +748,16 @@ class VirtualTSMuxer:
             is_last=(seg_idx == len(self.slots) - 1),
         )
 
-        # merge video frames and audio PES bundles in decode-timestamp order
+        # merge video frames, audio PES bundles, and optional DVB subtitle events in decode-timestamp order
         events = [(dts, 0, pts, is_key, data) for dts, pts, is_key, data in v_samples]
         events.extend((dts, 1, dts, False, data) for dts, data in a_bundles)
+        events.extend(self._get_sub_events_for_window(slot['t0_90k'], slot['t1_90k'], is_first=(seg_idx == 0)))
         events.sort(key=lambda x: (x[0], x[1]))
 
+        slot_pkts = slot['size'] // TS_PKT_SIZE
         pkts = [
             _build_psi_pkt(PID_PAT, _PAT_PAYLOAD),
-            _build_psi_pkt(PID_PMT, _PMT_PAYLOAD),
+            _build_psi_pkt(PID_PMT, self._pmt_payload),
         ]
         last_pcr_dts = None
         last_psi_dts = events[0][0] if events else 0
@@ -662,7 +765,7 @@ class VirtualTSMuxer:
         for dts, kind, pts, is_key, data in events:
             if dts - last_psi_dts >= PAT_PMT_INTERVAL_90K:
                 pkts.append(_build_psi_pkt(PID_PAT, _PAT_PAYLOAD))
-                pkts.append(_build_psi_pkt(PID_PMT, _PMT_PAYLOAD))
+                pkts.append(_build_psi_pkt(PID_PMT, self._pmt_payload))
                 last_psi_dts = dts
 
             if kind == 0:
@@ -676,13 +779,22 @@ class VirtualTSMuxer:
                     pcr = max(0, dts - 900)
                     last_pcr_dts = dts
                 _packetize_pes(pkts, PID_VIDEO, pes_hdr + annexb, pcr_90k=pcr, random_access=is_key)
-            else:
+            elif kind == 1:
                 pes_len = 3 + 5 + len(data)
                 pes_hdr = b'\x00\x00\x01\xc0' + struct.pack('>HBBB', pes_len, 0x80, 0x80, 5) + _encode_ts90(pts, 0x02)
                 _packetize_pes(pkts, PID_AUDIO, pes_hdr + data)
+            else:
+                sub_pid, sub_payload = data
+                pes_len = 3 + 5 + len(sub_payload)
+                if pes_len <= 65535:
+                    sub_pkts = []
+                    pes_hdr = b'\x00\x00\x01\xbd' + struct.pack('>HBBB', pes_len, 0x84, 0x80, 5) + _encode_ts90(pts, 0x02)
+                    _packetize_pes(sub_pkts, sub_pid, pes_hdr + sub_payload)
+                    # keep safe headroom so unusually dense subtitle bursts never overflow the slot
+                    if len(pkts) + len(sub_pkts) + 16 <= slot_pkts:
+                        pkts.extend(sub_pkts)
 
         real_count = len(pkts)
-        slot_pkts = slot['size'] // TS_PKT_SIZE
         if real_count > slot_pkts:
             raise TSMuxOverflowError(
                 f"Segment {seg_idx} overflowed slot ({real_count * TS_PKT_SIZE} > {slot['size']} bytes)"
@@ -769,6 +881,8 @@ class VirtualTSMuxer:
             return
 
         cc = {PID_PAT: 0, PID_PMT: 0, PID_VIDEO: 0, PID_AUDIO: 0}
+        for st in self._sub_streams:
+            cc[st['pid']] = 0
         seg_idx = self._find_slot_idx(start)
         last_refresh_seg = -1
         refresh_count = 0

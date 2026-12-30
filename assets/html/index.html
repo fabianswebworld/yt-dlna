@@ -146,7 +146,7 @@
                         <span class="value" id="stat-proxied">-</span>
                     </div>
                     <div class="status-item">
-                        <span class="label">Remuxed (FFmpeg)</span>
+                        <span class="label">Remuxed</span>
                         <span class="value warning" id="stat-remuxed">-</span>
                     </div>
                 </div>
@@ -155,6 +155,7 @@
                     <button class="btn btn-small danger" id="btn-show-restart-modal">Restart Daemon</button>
                     <button class="btn btn-small secondary" id="btn-purge-cache">Purge CDN URL Cache</button>
                     <button class="btn btn-small secondary" id="btn-purge-library">Reset Library</button>
+                    <button class="btn btn-small secondary" id="btn-purge-renderers">Purge Renderer List</button>
                 </div>
             </section>
 
@@ -199,7 +200,7 @@
                     </div>
                     <div class="card-desc">
                         <strong>Online Playlists</strong> are managed by the streaming services they are hosted on. Add an Online Playlist using its URL, and that playlist will be synced to <strong>yt-dlna</strong>'s library so it can be browsed with your DLNA client.
-                        <details><summary>More info...</summary><div class="card-desc-more"><p>An Online Playlist can be e.g. a YouTube playlist, TV show, or other collection from a broadcaster's streaming portal. For YouTube playlists, instead of the full URL, you can also use just the list= token from the URL.</p><p>Note that only the metadata of the entries are kept in the library - no videos are ever downloaded; instead, they are streamed to you DLNA client on-the-fly whenever you select them. To achieve this, <strong>yt-dlna</strong>'s proxy server will redirect your DLNA client directly to the resolved CDN URL (in <em>redirect</em> mode), or tunnel the streams to the DLNA client (in <em>proxy</em> mode, which can be useful for older DLNA clients that don't follow HTTP redirects). See the <em>Settings</em> tab for the mode settings.</p></div></details>
+                        <details><summary>More info...</summary><div class="card-desc-more"><p>An Online Playlist can be e.g. a YouTube playlist, TV show, or other collection from a broadcaster's streaming portal. For YouTube playlists, instead of the full URL, you can also use just the list= token from the URL.</p><p>Note that only the metadata of the entries are kept in the library - no videos are ever downloaded; instead, they are streamed to your DLNA client on-the-fly whenever you select them. To achieve this, <strong>yt-dlna</strong>'s proxy server will redirect your DLNA client directly to the resolved CDN URL (in <em>redirect</em> mode), or tunnel the streams to the DLNA client (in <em>proxy</em> mode, which can be useful for older DLNA clients that don't follow HTTP redirects). See the <em>Settings</em> tab for the mode settings.</p></div></details>
                     </div>
                     
                     <div id="playlists-list" class="playlists-list">
@@ -381,7 +382,7 @@
             <h2>Import Cookie File</h2>
             <form id="cookie-import-form">
                 <input type="hidden" id="modal-cookie-service">
-                <p class="modal-desc" id="modal-alert-desc">Import your cookie file for the selected service. You will need a cookies.txt in Netscape format; use an appropriate add-on for your browser to export your cookies in that format. <strong>Warning: Any cookie file that already exists with that name will be overwritten!</strong></p>
+                <p class="modal-desc">Import your cookie file for the selected service. You will need a cookies.txt in Netscape format; use an appropriate add-on for your browser to export your cookies in that format. <strong>Warning: Any cookie file that already exists with that name will be overwritten!</strong></p>
                 <p class="modal-desc modal-desc-small">Remember to click <strong>'Save Changes'</strong> for the service you are currently editing if you have just enabled (or changed) the cookie file path.</p>
                 <div class="form-group">
                     <label id="modal-cookie-label">Target Service: youtube</label>

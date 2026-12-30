@@ -711,11 +711,18 @@ def add_custom_playlist_item():
                     utils.log(_LOG_SRC, f"Instant background pre-resolve for '{utils.short(url)}'...", "cache")
                     entry, _ = proxy.resolve_cdn_url(url, service_name=service, force_dash=force_dash, force_no_dash=force_no_dash, force_audio=force_audio)
 
-                    if not name and entry:
-                        srv_cfg = utils.get_service_config(service)
-                        norm_url = proxy._normalize_video_url(url, srv_cfg['extractor'])
-                        info = utils.extract_youtube_info(norm_url, extra_opts={'extract_flat': True})
-                        fetched_title = info.get('title') if isinstance(info, dict) else None
+                    if not name and isinstance(entry, dict):
+                        fetched_title = entry.get('title')
+                        if not fetched_title:
+                            srv_cfg = utils.get_service_config(service)
+                            norm_url = proxy._normalize_video_url(url, srv_cfg['extractor'])
+                            info = utils.extract_youtube_info(
+                                norm_url,
+                                extra_opts={'extract_flat': True},
+                                use_cookies=srv_cfg['use_cookies_for_playback'],
+                                cookie_path=srv_cfg['cookie_path'],
+                            )
+                            fetched_title = info.get('title') if isinstance(info, dict) else None
                         if fetched_title:
                             with utils._file_lock:
                                 with open(full_path, 'r', encoding='utf-8') as rf:
@@ -796,6 +803,17 @@ def purge_library_api():
         return jsonify({'status': 'success', 'message': 'Playlist library reset successfully'})
     return jsonify({'status': 'error', 'message': 'Failed to reset playlist library'}), 500
 
+@app.route('/api/fonts', strict_slashes=False)
+def get_fonts_api():
+    """Lists all .ttf font files found in the assets/fonts/ folder relative to SCRIPT_DIR."""
+    fonts_dir = os.path.join(utils.SCRIPT_DIR, 'assets', 'fonts')
+    fonts = []
+    if os.path.isdir(fonts_dir):
+        for fname in sorted(os.listdir(fonts_dir), key=str.lower):
+            if fname.lower().endswith('.ttf') and os.path.isfile(os.path.join(fonts_dir, fname)):
+                fonts.append(f"assets/fonts/{fname}")
+    return jsonify({'status': 'success', 'fonts': fonts})
+
 @app.route('/api/renderers', strict_slashes=False)
 def get_renderers_api():
     """Returns discovered UPnP MediaRenderers and currently configured default."""
@@ -821,6 +839,13 @@ def trigger_renderer_scan_api():
     import dlna_server
     threading.Thread(target=dlna_server.scan_for_renderers, daemon=True).start()
     return jsonify({'status': 'success', 'message': 'Renderer scan initiated'})
+
+@app.route('/api/renderers/purge', methods=['POST'])
+def purge_renderers_api():
+    """Purges cached renderers except default and last used."""
+    import dlna_server
+    removed = dlna_server.purge_renderers()
+    return jsonify({'status': 'success', 'message': f'Purged {removed} renderer(s) (kept default and last used)'})
 
 @app.route('/api/renderers/default', methods=['POST'])
 def set_default_renderer_api():

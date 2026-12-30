@@ -24,6 +24,7 @@ import http.cookiejar
 import logging
 import utils
 import ts_muxer
+import dvb_sub
 
 _LOG_SRC = __name__
 
@@ -78,6 +79,61 @@ def log_ffmpeg_stderr(proc):
         except Exception:
             pass
 
+def _get_subtitle_config():
+    cfg = utils.load_config()
+    raw_langs = cfg.get('subtitles', 'languages', fallback='en,de')
+    langs = [l.strip().lower() for l in raw_langs.split(',') if l.strip()]
+    font_path = cfg.get('subtitles', 'font_path', fallback='assets/fonts/teletext-decoder.ttf').strip()
+    if font_path and not os.path.isabs(font_path):
+        font_path = os.path.join(utils.SCRIPT_DIR, font_path)
+    raw_spacing = cfg.get('subtitles', 'line_spacing', fallback='').strip()
+    line_spacing = None
+    if raw_spacing != '':
+        try:
+            line_spacing = int(raw_spacing)
+        except Exception:
+            line_spacing = None
+    return {
+        'enable_subtitles': cfg.getboolean('subtitles', 'enable_subtitles', fallback=True),
+        'languages': langs,
+        'allow_auto': cfg.getboolean('subtitles', 'allow_auto', fallback=True),
+        'include_multiple_languages': cfg.getboolean('subtitles', 'include_multiple_languages', fallback=False),
+        'font_path': font_path,
+        'font_size': cfg.getint('subtitles', 'font_size', fallback=32),
+        'line_spacing': line_spacing,
+        'style': cfg.get('subtitles', 'style', fallback='box').strip().lower() or 'box',
+        'box_opacity': cfg.getfloat('subtitles', 'box_opacity', fallback=0.7),
+        'dropshadow_opacity': cfg.getfloat('subtitles', 'dropshadow_opacity', fallback=0.6),
+        'outline_opacity': cfg.getfloat('subtitles', 'outline_opacity', fallback=1.0),
+        'text_opacity': cfg.getfloat('subtitles', 'text_opacity', fallback=1.0),
+        'brightness': cfg.getfloat('subtitles', 'brightness', fallback=1.0),
+        'bottom_margin': cfg.getfloat('subtitles', 'bottom_margin', fallback=0.07),
+        'max_resolution': cfg.get('subtitles', 'max_resolution', fallback='').strip(),
+    }
+
+def _sub_langs_sig(sub_cfg):
+    return f"{','.join(sub_cfg.get('languages', []))}:{int(bool(sub_cfg.get('allow_auto')))}"
+
+def _sub_cache_sig(sub_cfg):
+    if not sub_cfg or not sub_cfg.get('enable_subtitles'):
+        return None
+    return (
+        tuple(sub_cfg.get('languages', [])),
+        bool(sub_cfg.get('allow_auto')),
+        bool(sub_cfg.get('include_multiple_languages')),
+        sub_cfg.get('font_path', ''),
+        int(sub_cfg.get('font_size', 32)),
+        sub_cfg.get('line_spacing'),
+        sub_cfg.get('style', 'box'),
+        float(sub_cfg.get('box_opacity', 0.7)),
+        float(sub_cfg.get('dropshadow_opacity', 0.6)),
+        float(sub_cfg.get('outline_opacity', 1.0)),
+        float(sub_cfg.get('text_opacity', 1.0)),
+        float(sub_cfg.get('brightness', 1.0)),
+        float(sub_cfg.get('bottom_margin', 0.07)),
+        sub_cfg.get('max_resolution', ''),
+    )
+
 def _normalize_video_url(video_id, extractor=None):
     """Normalizes a raw video ID or URL into a fully-qualified URL for yt-dlp."""
     if video_id.startswith('http://') or video_id.startswith('https://'):
@@ -91,6 +147,8 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
     video_id = urllib.parse.unquote(video_id)
     config = utils.load_config()
     srv_cfg = utils.get_service_config(service_name)
+    sub_cfg = _get_subtitle_config()
+    sub_langs_sig = _sub_langs_sig(sub_cfg)
 
     # overrides for /remux/ or /*no-remux/ routes
     if force_no_dash or force_audio:
@@ -106,6 +164,14 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
     if cached_entry:
         # validate cached entry against the requested mode (audio vs DASH vs single progressive MP4)
         if 'duration' not in cached_entry:
+            cache_invalid = True
+        elif (
+            sub_cfg['enable_subtitles']
+            and not force_audio
+            and not force_no_dash
+            and cached_entry.get('is_dash')
+            and ('sub_tracks' not in cached_entry or cached_entry.get('sub_langs') != sub_langs_sig)
+        ):
             cache_invalid = True
         elif force_audio:
             cache_invalid = not cached_entry.get('audio_url')
@@ -197,12 +263,15 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
 
     req_formats = info.get('requested_formats')
     if req_formats and len(req_formats) >= 2:
-        v_url, a_url = None, None
+        v_url, a_url, orig_lang = None, None, None
         for fmt in req_formats:
             if fmt.get('vcodec') != 'none' and not v_url:
                 v_url = fmt.get('url')
             elif fmt.get('acodec') != 'none' and not a_url:
                 a_url = fmt.get('url')
+                orig_lang = fmt.get('language')
+        if not orig_lang:
+            orig_lang = info.get('language')
 
         if v_url and a_url:
             entry = {
@@ -212,6 +281,14 @@ def resolve_cdn_url(video_id, service_name='auto', min_remaining_ttl=0, force_da
                 'title': info.get('title'),
                 'duration': info.get('duration')
             }
+            if sub_cfg['enable_subtitles']:
+                entry['orig_lang'] = orig_lang
+                entry['sub_langs'] = sub_langs_sig
+                entry['sub_tracks'] = dvb_sub.pick_subtitle_tracks(
+                    info,
+                    sub_cfg['languages'],
+                    allow_auto=sub_cfg['allow_auto'],
+                )
             utils.set_cached_url(video_id, entry, service_name=service_name)
             return entry, False
 
@@ -228,6 +305,8 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0, 
 
     config = utils.load_config()
     srv_cfg = utils.get_service_config(service_name)
+    sub_cfg = _get_subtitle_config()
+    sub_langs_sig = _sub_langs_sig(sub_cfg)
     enable_remux = False if force_audio else config.getboolean('proxy', 'enable_remux', fallback=False)
     remux_threshold = config.getint('proxy', 'remux_threshold', fallback=0)
 
@@ -241,6 +320,13 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0, 
         cached = utils.get_cached_url(v_id, service_name=service_name, min_remaining_ttl=min_remaining_ttl)
         if cached:
             if 'duration' not in cached:
+                cache_ok = False
+            elif (
+                sub_cfg['enable_subtitles']
+                and not force_audio
+                and cached.get('is_dash')
+                and ('sub_tracks' not in cached or cached.get('sub_langs') != sub_langs_sig)
+            ):
                 cache_ok = False
             elif force_audio:
                 cache_ok = bool(cached.get('audio_url'))
@@ -347,12 +433,15 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0, 
 
             req_formats = info.get('requested_formats')
             if req_formats and len(req_formats) >= 2:
-                v_url, a_url = None, None
+                v_url, a_url, orig_lang = None, None, None
                 for fmt in req_formats:
                     if fmt.get('vcodec') != 'none' and not v_url:
                         v_url = fmt.get('url')
                     elif fmt.get('acodec') != 'none' and not a_url:
                         a_url = fmt.get('url')
+                        orig_lang = fmt.get('language')
+                if not orig_lang:
+                    orig_lang = info.get('language')
 
                 if v_url and a_url:
                     entry = {
@@ -362,6 +451,14 @@ def resolve_cdn_urls_batch(video_ids, service_name='auto', min_remaining_ttl=0, 
                         'title': info.get('title'),
                         'duration': info.get('duration')
                     }
+                    if sub_cfg['enable_subtitles']:
+                        entry['orig_lang'] = orig_lang
+                        entry['sub_langs'] = sub_langs_sig
+                        entry['sub_tracks'] = dvb_sub.pick_subtitle_tracks(
+                            info,
+                            sub_cfg['languages'],
+                            allow_auto=sub_cfg['allow_auto'],
+                        )
                     results[target_id] = entry
                     utils.set_cached_url(target_id, entry, service_name=service_name)
                     continue
@@ -472,6 +569,9 @@ def _stream_internal(service, video_id, mode_override=None, target_format_overri
     """Master handler for all resolving routes."""
     config = utils.load_config()
     global_mode = config.get('proxy', 'mode', fallback='redirect').strip().lower()
+    # re-attach query string if client unescaped %3F back to '?'
+    if request.query_string:
+        video_id = f"{video_id}?{request.query_string.decode('utf-8', errors='ignore')}"
     
     # evaluate explicit remux / no-remux / audio-only flags
     force_remux = (mode_override == 'remux')
@@ -520,6 +620,9 @@ def _stream_internal(service, video_id, mode_override=None, target_format_overri
 def _static_internal(target_url, mode):
     """Master handler for all non-resolving (custom playlist) routes."""
     url = urllib.parse.unquote(target_url)
+    # re-attach query string if client unescaped %3F back to '?'
+    if request.query_string:
+        url = f"{url}?{request.query_string.decode('utf-8', errors='ignore')}"
     
     if mode == 'bounce':
         utils.log(_LOG_SRC, f"Bouncing client to static URL: {utils.short(url)}", level=-3)
@@ -677,11 +780,36 @@ def _evict_and_invalidate_dash(cache_key, video_id):
     if video_id:
         utils.invalidate_cached_url(urllib.parse.unquote(video_id))
 
+def _resolve_active_sub_tracks(cached_entry, sub_cfg):
+    if not sub_cfg['enable_subtitles']:
+        return None
+    raw_tracks = cached_entry.get('sub_tracks') or []
+    filtered = dvb_sub.filter_tracks_for_mux(
+        raw_tracks,
+        sub_cfg['languages'],
+        include_multiple=sub_cfg['include_multiple_languages'],
+        allow_auto=sub_cfg['allow_auto'],
+        orig_lang=cached_entry.get('orig_lang'),
+    )
+    if not filtered:
+        return None
+    if not dvb_sub.PILLOW_AVAILABLE:
+        utils.log(_LOG_SRC, "Subtitles enabled, but Pillow is not installed (run 'sudo apt install python3-pil'). Continuing without subtitles.", level=2, type='W')
+        return None
+    if not os.path.exists(sub_cfg['font_path']):
+        utils.log(_LOG_SRC, f"Subtitle font file not found at '{sub_cfg['font_path']}'. Continuing without subtitles.", level=2, type='W')
+        return None
+    return filtered
+
 def _serve_internal_ts_implementation(cached_entry, identifier, service=None, video_id=None, _retried=False):
     """Serves a seekable, pausable virtual MPEG-TS stream using ts_muxer.py."""
     v_url = cached_entry.get('video_url')
     a_url = cached_entry.get('audio_url')
-    cache_key = (v_url, a_url)
+    sub_cfg = _get_subtitle_config()
+    sub_sig = _sub_cache_sig(sub_cfg)
+    sub_tracks = _resolve_active_sub_tracks(cached_entry, sub_cfg)
+
+    cache_key = (v_url, a_url, sub_sig)
     if video_id is None and ':' in identifier:
         service, video_id = identifier.split(':', 1)
 
@@ -692,14 +820,15 @@ def _serve_internal_ts_implementation(cached_entry, identifier, service=None, vi
 
     try:
         if mux is None:
-            mux = ts_muxer.VirtualTSMuxer(v_url, a_url)
+            mux = ts_muxer.VirtualTSMuxer(v_url, a_url, sub_tracks=sub_tracks, sub_cfg=sub_cfg)
             with _ts_muxer_lock:
                 _ts_muxer_cache[cache_key] = mux
                 _ts_muxer_cache.move_to_end(cache_key)
                 while len(_ts_muxer_cache) > _MAX_TS_MUXERS:
                     _ts_muxer_cache.popitem(last=False)
-            utils.log(_LOG_SRC, f"Remuxing DASH to TS for {utils.short(identifier)} on the fly via ts_muxer ({len(mux.slots)} segs, {mux.total_size:,} bytes)...", level=-3)
-            utils.log(_LOG_SRC, f"Remuxing DASH to TS for {identifier} on the fly via ts_muxer ({len(mux.slots)} segs, {mux.total_size:,} bytes)...", level=4)
+            sub_note = f", {len(mux._sub_streams)} sub track(s)" if mux._sub_streams else ""
+            utils.log(_LOG_SRC, f"Remuxing DASH to TS for {utils.short(identifier)} on the fly via ts_muxer ({len(mux.slots)} segs, {mux.total_size:,} bytes{sub_note})...", level=-3)
+            utils.log(_LOG_SRC, f"Remuxing DASH to TS for {identifier} on the fly via ts_muxer ({len(mux.slots)} segs, {mux.total_size:,} bytes{sub_note})...", level=4)
             utils.record_stream_event('remuxed')
 
         time_seek_hdr = request.headers.get('TimeSeekRange.dlna.org')
@@ -767,14 +896,15 @@ def _serve_internal_ts_implementation(cached_entry, identifier, service=None, vi
             if mux.v_url != failed_v_url or mux.a_url != failed_a_url:
                 return True
             utils.log(_LOG_SRC, f"DASH URL expired mid-stream for {utils.short(identifier)}. Re-resolving both streams...", level=2, type='W')
-            _evict_and_invalidate_dash((failed_v_url, failed_a_url), video_id)
+            _evict_and_invalidate_dash((failed_v_url, failed_a_url, sub_sig), video_id)
             try:
                 new_entry, _ = resolve_cdn_url(video_id, service_name=service, force_dash=True)
                 if not (isinstance(new_entry, dict) and new_entry.get('is_dash')):
                     return False
                 new_v, new_a = new_entry.get('video_url'), new_entry.get('audio_url')
-                new_mux = ts_muxer.VirtualTSMuxer(new_v, new_a)
-                new_key = (new_v, new_a)
+                new_sub_tracks = _resolve_active_sub_tracks(new_entry, sub_cfg) if sub_tracks else None
+                new_mux = ts_muxer.VirtualTSMuxer(new_v, new_a, sub_tracks=new_sub_tracks, sub_cfg=sub_cfg)
+                new_key = (new_v, new_a, sub_sig)
                 if mux.try_update_streams(new_mux):
                     with _ts_muxer_lock:
                         _ts_muxer_cache[new_key] = mux
@@ -804,7 +934,7 @@ def _serve_internal_ts_implementation(cached_entry, identifier, service=None, vi
             utils.log(_LOG_SRC, f"Client disconnected for {identifier}", level=4)
         except ts_muxer.TSUpstreamAuthError as e:
             if not replaced_by_new_mux:
-                _evict_and_invalidate_dash((mux.v_url, mux.a_url), video_id)
+                _evict_and_invalidate_dash((mux.v_url, mux.a_url, sub_sig), video_id)
                 utils.log(_LOG_SRC, f"Upstream rejected segment mid-stream for {identifier} ({e}). Invalidated cached DASH URLs.", "ts_muxer", level=2, type='W')
         except ts_muxer.TSMuxError as e:
             utils.log(_LOG_SRC, f"Internal TS muxer error for {identifier}: {e}", "ts_muxer", level=1, type='E')
@@ -946,12 +1076,20 @@ def _serve_remux_implementation(cached_entry, identifier, target_format_override
     return Response(stream_with_context(generate_remux()), status=200, headers=response_headers)
 
 def _serve_dummy_file():
-    """Helper to serve the dummy silence file for 'hit' triggers."""
-    dummy_path = os.path.join(utils.SCRIPT_DIR, "assets", "dummy.mp3")
+    """Helper to serve the configured dummy silence file for 'hit' triggers."""
+    dummy_path, dummy_mime, _, dummy_features, _ = utils.get_dummy_info()
     if os.path.exists(dummy_path):
         with open(dummy_path, 'rb') as f:
             data = f.read()
-        return Response(data, mimetype="audio/mpeg")
+        return Response(
+            data,
+            mimetype=dummy_mime,
+            headers={
+                'Accept-Ranges': 'bytes',
+                'transferMode.dlna.org': 'Streaming',
+                'contentFeatures.dlna.org': dummy_features,
+            }
+        )
     else:
         return Response(status=204)
 
